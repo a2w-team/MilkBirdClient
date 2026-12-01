@@ -114,6 +114,10 @@ impl Failure {
         Self::new("invalid_response", "俱乐部返回了无法读取的结果。")
     }
 
+    pub fn session_changed() -> Self {
+        Self::new("session_changed", "登录状态已变化。")
+    }
+
     pub fn login_required() -> Self {
         Self::new(
             "not_logged_in",
@@ -404,6 +408,151 @@ impl Api {
         let request = self.long.get(url).query(&[("after", after), ("wait", 25)]);
         let result = Self::send(request, Some(token))?;
         serde_json::from_value(result).map_err(|_| Failure::invalid_response())
+    }
+
+    pub fn find_meeting_rooms(&self, token: &str, payload: &Value) -> ApiResult {
+        self.write(
+            Method::POST,
+            &["personal", "meeting-rooms", "search"],
+            Some(payload),
+            Some(token),
+        )
+    }
+
+    pub fn book_meeting_room(&self, token: &str, payload: &Value) -> ApiResult {
+        self.write(
+            Method::POST,
+            &["personal", "meeting-bookings"],
+            Some(payload),
+            Some(token),
+        )
+    }
+
+    pub fn cancel_meeting_room(&self, token: &str, id: &str, payload: &Value) -> ApiResult {
+        self.write(
+            Method::POST,
+            &["personal", "meeting-bookings", id, "cancel"],
+            Some(payload),
+            Some(token),
+        )
+    }
+
+    pub fn get_operation(&self, token: &str, id: &str) -> ApiResult {
+        self.get(&["personal", "operations", id], &[], token)
+    }
+
+    pub fn create_watch(&self, token: &str, source: &str, body: &Value) -> ApiResult {
+        self.write(
+            Method::POST,
+            &["personal", "watches", source],
+            Some(body),
+            Some(token),
+        )
+    }
+
+    pub fn update_watch(&self, token: &str, id: &str, body: &Value) -> ApiResult {
+        self.write(
+            Method::PATCH,
+            &["personal", "watches", id],
+            Some(body),
+            Some(token),
+        )
+    }
+
+    pub fn stop_watch(&self, token: &str, id: &str, body: &Value) -> ApiResult {
+        self.write(
+            Method::POST,
+            &["personal", "watches", id, "stop"],
+            Some(body),
+            Some(token),
+        )
+    }
+
+    pub fn watch_query(&self, token: &str, hits: bool, body: &Value) -> ApiResult {
+        let endpoint = if hits { "watch-hits" } else { "watches" };
+        let mut query = Vec::new();
+        for (key, value) in body.as_object().ok_or_else(Failure::invalid_request)? {
+            let value = match key.as_str() {
+                "watchId" | "hitId" if hits => value
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned),
+                "includeSharedContent" if hits => value.as_bool().map(|flag| flag.to_string()),
+                "limit" | "offset" => value.as_u64().map(|number| number.to_string()),
+                _ => None,
+            }
+            .ok_or_else(Failure::invalid_request)?;
+            query.push((key.as_str(), value));
+        }
+        let request = self
+            .short
+            .get(self.url(&["personal", endpoint])?)
+            .query(&query);
+        Self::send(request, Some(token))
+    }
+
+    pub fn watch_inbox(&self, token: &str) -> ApiResult<(Value, Value)> {
+        let mut watches = Vec::new();
+        let mut offset = 0;
+        loop {
+            let page = match self.watch_query(token, false, &json!({"offset": offset, "limit": 20}))
+            {
+                Err(error) if offset == 0 && error.code == "not_found" => {
+                    return Ok((json!([]), json!([])));
+                }
+                result => result?,
+            };
+            watches.extend(
+                page["watches"]
+                    .as_array()
+                    .ok_or_else(Failure::invalid_response)?
+                    .iter()
+                    .cloned(),
+            );
+            let Some(next_offset) = page["nextOffset"].as_u64() else {
+                break;
+            };
+            if next_offset <= offset {
+                return Err(Failure::invalid_response());
+            }
+            offset = next_offset;
+        }
+        let mut hits = self.watch_query(
+            token,
+            true,
+            &json!({"includeSharedContent": true, "limit": 20}),
+        )?;
+        Ok((json!(watches), hits["hits"].take()))
+    }
+
+    pub fn personal_approvals(&self, token: &str) -> ApiResult<Vec<Value>> {
+        let mut result = self.get(&["personal", "approvals"], &[], token)?;
+        serde_json::from_value(result["approvals"].take()).map_err(|_| Failure::invalid_response())
+    }
+
+    pub fn decide_personal_approval(
+        &self,
+        token: &str,
+        secret: Option<&str>,
+        id: &str,
+        confirm: bool,
+        proof: &Value,
+    ) -> ApiResult {
+        let secret = secret
+            .filter(|_| {
+                matches!(
+                    self.base.host_str(),
+                    Some("127.0.0.1" | "localhost" | "[::1]")
+                )
+            })
+            .ok_or_else(Failure::confirmation_required)?;
+        let decision = if confirm { "confirm" } else { "reject" };
+        let request = self
+            .short
+            .post(self.url(&["personal", "approvals", id, decision])?)
+            .header("X-MilkBird-Device-Confirmation", secret)
+            .json(proof);
+        Self::send(request, Some(token))
     }
 
     pub fn list_rooms(&self, token: &str) -> ApiResult {

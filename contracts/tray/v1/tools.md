@@ -1,13 +1,15 @@
 # a2w Skill → 本地托盘 · Agent 工具协议 v1
 
-本契约定义本地 Agent（通过 `skills/a2w/scripts/a2w_tray.py`）与常驻托盘（`MilkBirdClient`）之间的 Unix Domain Socket 协议。
+本契约定义本地 Agent（通过 `skills/a2w/scripts/a2w_tray.py` 或 Personal MCP）与常驻托盘（`MilkBirdClient`）之间的 Unix Domain Socket 协议。
 
 ## 1. 传输约定
 
 - Socket 路径：`${MILKBIRD_TRAY_DIR:-$HOME/.milkbird}/tray.sock`
 - 目录权限 `0700`、socket 权限 `0600`、本地凭据文件 `${MILKBIRD_TRAY_DIR:-$HOME/.milkbird}/session.json` 权限 `0600`。
 - 每次短连接发送一行 UTF-8 JSON + `\n`，收到一行 JSON 回复 + `\n` 后关闭。请求与响应上限均为 **32 KiB**，包含换行符。
-- 请求必须是仅含 `version`、`action` 和 `payload` 的 JSON 对象，`payload` 必须是对象。帧格式有误时返回 `invalid_request`。
+- 请求必须是仅含 `version`、`action`、`payload` 和可选 `expectedMemberId` 的 JSON 对象，`payload` 必须是对象。帧格式有误时返回 `invalid_request`。
+- `expectedMemberId` 可放在顶层或 `payload`，须为非空字符串。两处同时提供时必须一致，托盘校验后会从业务 payload 移除该字段。当前登录成员不同或已登出时返回 `session_changed`。未提供绑定的 `status` 可用于读取当前成员 ID。
+- 托盘最多同时处理 4 个连接，另外可排队 4 个。队列已满时立即返回 `tray_busy`，调用方可稍后重试。
 
 ## 2. 统一请求与响应格式
 
@@ -25,7 +27,7 @@
 ```json
 {"ok": false, "code": "not_logged_in", "message": "请先在 MilkBird Tray 用 hkust-gz.edu.cn 校园邮箱登录。"}
 ```
-常见错误码包括 `invalid_request`、`unsupported_version`、`unknown_action`、`response_too_large`、`confirmation_required`、`not_logged_in` 和 `server_unavailable`。托盘未启动时，脚本会返回 `tray_unavailable`。
+常见错误码包括 `invalid_request`、`unsupported_version`、`unknown_action`、`response_too_large`、`confirmation_required`、`not_logged_in`、`session_changed`、`tray_busy` 和 `server_unavailable`。托盘未启动时，脚本会返回 `tray_unavailable`。
 Hub 返回的 `active_demand_limit_reached`、`room_expired` 和 `demand_not_editable` 会保留原错误码。`demand_not_editable` 的托盘提示为「当前需求状态已不可修改。」
 
 ## 3. Agent 可调用的工具动作（Action 清单）
@@ -57,6 +59,31 @@ Hub 返回的 `active_demand_limit_reached`、`room_expired` 和 `demand_not_edi
 | `save_profile_draft` | `{changes}` | 保存未确认草稿，返回 `{status: "draft"}` |
 | `discard_profile_draft` | `{}` | 清除当前账号的草稿，返回 `{status: "discarded"}` |
 | `discard_failed_profile_edit` | `{mutationId}` | 移除已被后台拒绝的本机编辑记录，返回 `{status: "discarded"}` |
+| `find_meeting_rooms` | `{date, start, end, building?, minCapacity?, limit?}` | 搜索指定北京时间段，返回房间及各自短期 `quoteId` |
+| `book_meeting_room` | `{quoteId, title, idempotencyKey}` | 创建需要成员确认的预约操作，返回 `{operationId, status: "awaiting_approval", expiresAt}` |
+| `cancel_meeting_room` | `{bookingId, idempotencyKey}` | 创建需要成员确认的取消操作，返回同形受理回执。取消使用独立幂等键 |
+| `get_operation` | `{operationId}` | 返回当前操作状态与冻结预览，以成员为权限边界 |
+| `get_personal_memory` | `{}` | 读取已绑定成员的本机记忆 |
+| `update_personal_memory` | `{homeBuilding?, diet?, meetingDefaults?, notes?, appendMeal?}` | 局部更新本机记忆，返回完整对象 |
+| `watch_outlook_mail` | `{idempotencyKey, title, folders?, senders?, subjectKeywords?, onlyUnread?, filterRubric?, deliveryMode?, digestTimeLocal?, cooldownMinutes?, quietHours?, expiresAt?}` | 创建一条 Outlook 规则与投递安排 |
+| `watch_x_posts` | `{idempotencyKey, title, handles?, keywords?, filterRubric?, deliveryMode?, digestTimeLocal?, cooldownMinutes?, quietHours?, expiresAt?}` | 创建 X 规则 |
+| `list_watches` | `{limit?, offset?}` | 查询规则、版本和 Runner 状态 |
+| `update_watch` | `{watchId, expectedVersion, …changes}` | 应用变更，扩权返回待确认操作 |
+| `stop_watch` | `{watchId, expectedVersion}` | 停用规则并失效旧 Runner 租约 |
+| `get_watch_hits` | `{watchId?, hitId?, includeSharedContent?, limit?, offset?}` | 查询持久命中。默认仅元数据，显式读取的内容带不可信标记 |
+
+Personal 的字段及错误码见 [Personal HTTP 契约](../../club/v1/personal.md)。**审批确认与拒绝绝不通过 `tray.sock` 暴露**。审批挑战和设备确认凭据也只用于 Tray 主窗口的审批流程。 Watch 动作必须提供 `expectedMemberId`。Runner 上报、状态更新和汇总刷新只能走 Hub 的设备鉴权入口。
+
+个人记忆两个请求必须提供 `expectedMemberId`。记忆保存在 Tray 私有目录的 `personal-memory.json`，权限 `0600`，按成员 ID 隔离。两个动作都只读写本机文件，独立于 Hub 与俱乐部画像。首次读取返回空楼栋、空列表、预算 40 元和时长 60 分钟。
+
+- `homeBuilding` 最多 32 字节，空字符串清除此字段。
+- `diet` 只合并传入的子字段。`likes`、`dislikes`、`allergies` 各最多 12 项，每项最多 48 字节。`budgetDefault` 为 1–1000 的整数人民币元。
+- `meetingDefaults` 只合并传入的子字段。`durationMinutes` 为 1–1440 的整数，`preferredBuildings` 最多 8 项，每项最多 32 字节。
+- `notes` 最多 10 项，各最多 160 字节。列表更新用传入列表整体替换。
+- `appendMeal` 填写 `{date, meal, place, note?}`，日期为北京时间的 `YYYY-MM-DD`，餐次与地点最多 64 和 96 字节，备注最多 128 字节。返回的 `recentMeals` 按追加顺序保留最后 30 条。
+- 不支持的字段或非法值返回 `invalid_request`。文件无法读取或保存时返回 `personal_memory_io`。
+
+Personal stdio MCP 共 15 个工具。`find_meal_options` 和 `recommend_meal` 在 MCP 进程内执行。前者筛选校内目录和可选高德 POI，可脱离 Tray 使用。后者先带 `expectedMemberId` 请求 `get_personal_memory`，按记忆、北京时间餐次、可选实时天气和多源候选返回推荐。成员变更时透传 `session_changed`。常驻楼栋、饮食限制和用餐记录留在本机决策流程。详见 [MCP 说明](../../../apps/mcp/README.md)。
 
 `unreadByDemand` 以需求 ID 为键，值为 `{responseCount, roomMessageCount}`。`unreadByRoom` 以群聊 ID 为键，值为群消息未读数。`unreadCount` 等于所有 `responseCount` 加上所有群消息未读数。
 

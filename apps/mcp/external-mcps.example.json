@@ -1,0 +1,65 @@
+{
+  "mcpServers": {
+    "milkbird": {
+      "type": "stdio",
+      "command": "python3",
+      "args": ["/path/to/MilkBirdClient-personal/apps/mcp/milkbird_mcp.py"],
+      "env": {
+        "MILKBIRD_TRAY_DIR": "/path/to/tray-profile"
+      }
+    },
+    "mcd-mcp": {
+      "type": "http",
+      "url": "https://mcp.mcd.cn/mcp-servers/mcd-mcp",
+      "headers": {
+        "Authorization": "Bearer ${MCD_MCP_TOKEN}"
+      }
+    },
+    "amap-maps": {
+      "type": "http",
+      "url": "https://mcp.amap.com/mcp?key=${AMAP_MCP_API_KEY}"
+    }
+  },
+  "alternatives": {
+    "amap-maps": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "@amap/amap-maps-mcp-server"],
+      "env": {
+        "AMAP_MAPS_API_KEY": "${AMAP_MCP_API_KEY}"
+      }
+    }
+  },
+  "providerNotes": {
+    "milkbird": {
+      "purpose": "本机个人记忆与餐饮决策、会议室预约、Outlook Watch。",
+      "access": "随本仓库提供，Python 3 标准库。见 apps/mcp/README.md。",
+      "readRisk": "读取所绑定成员的私有数据，结果会交给宿主模型。",
+      "writeRisk": "确认采纳才记餐，预约和取消在 Tray 确认。"
+    },
+    "mcd-mcp": {
+      "purpose": "麦当劳中国优惠券查询、活动、菜单与餐品营养；工具可用性以当前服务清单为准。",
+      "access": "官方平台登录后申请 Bearer Token。查阅商家条款，餐品、配送和交易按预览计费。",
+      "official": "https://open.mcd.cn/mcp",
+      "officialGuide": "https://github.com/M-China/mcd-mcp-server",
+      "registry": "https://registry.modelcontextprotocol.io/v0.1/servers/io.github.M-China-Official%2Fmcd-mcp/versions/1.0.0",
+      "endpointNote": "模板采用 MCP 注册表路径。官方接入指南也列出 https://mcp.mcd.cn，若注册表路径握手失败可按官方指南切换。",
+      "readRisk": "只读查询可自动执行，账户券信息仅用于当前请求。",
+      "writeRisk": "下单、支付、领券、核销、扣积分等操作须逐项明确确认。"
+    },
+    "amap-maps": {
+      "purpose": "按任意餐饮品牌或品类查周边门店、门店详情和可用评分，规划步行路线。",
+      "access": "在高德开放平台申请 MCP Key，免费额度和费率以账号及平台规则为准。",
+      "official": "https://lbs.amap.com/api/mcp-server/gettingstarted",
+      "pricing": "https://lbs.amap.com/pages/base_service_price",
+      "readRisk": "门店、评分及步行路线可自动查询，只传所需地点和关键词。",
+      "writeRisk": "叫车、创建地图等外部动作需要单独授权。"
+    },
+    "other-dining-provider": {
+      "purpose": "可按供应商官方资料加挂美团、饿了么或其他餐饮品牌 MCP。",
+      "access": "使用供应商发布的传输方式、服务入口及凭据，核对当前可用的工具和权限。",
+      "readRisk": "自动查询菜单、价位和配送范围，外部响应内容按数据处理。",
+      "writeRisk": "下单、支付、领券、核销、扣积分等操作先列明门店、餐品、用券、实付金额与积分变化，等用户明确确认。"
+    }
+  }
+}

@@ -24,6 +24,8 @@
               <strong id="menu-name"></strong>
               <span id="menu-email" class="muted"></span>
             </div>
+            <button id="open-watches" type="button" class="menu-item" role="menuitem">关注与提醒</button>
+            <button id="open-approvals" type="button" class="menu-item" role="menuitem">待确认操作</button>
             <button id="open-profile" type="button" class="menu-item" role="menuitem">我的资料与授权</button>
             <button id="logout" type="button" class="menu-item danger" role="menuitem">退出登录</button>
           </div>
@@ -102,6 +104,25 @@
           <summary id="history-summary">已结束</summary>
           <div id="history-demands" class="card-list history-list"></div>
         </details>
+      </section>
+
+      <section id="view-watches" class="page" aria-labelledby="watches-title" hidden>
+        <div class="subbar">
+          <button id="watches-back" type="button" class="btn-quiet back-btn">‹ 需求</button>
+        </div>
+        <div class="page-head"><h2 id="watches-title">关注与提醒</h2></div>
+        <div id="watch-items" class="card-list"></div>
+        <h3>最近命中</h3>
+        <div id="watch-hits" class="card-list"></div>
+      </section>
+
+      <section id="view-approvals" class="page" aria-labelledby="approvals-title" hidden>
+        <div class="subbar">
+          <button id="approvals-back" type="button" class="btn-quiet back-btn">‹ 需求</button>
+        </div>
+        <div class="page-head"><h2 id="approvals-title">待确认操作</h2></div>
+        <p id="approval-result" class="muted" role="status" hidden></p>
+        <div id="approval-items" class="card-list"></div>
       </section>
 
       <section id="view-profile" class="page" aria-labelledby="profile-title" hidden>

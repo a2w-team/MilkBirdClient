@@ -2,6 +2,7 @@ mod api;
 mod bridge;
 mod hub;
 mod outbox;
+mod personal_memory;
 mod profile_cache;
 mod session;
 
@@ -154,6 +155,140 @@ async fn verify_email_code(
 #[tauri::command]
 async fn logout(state: State<'_, Arc<Hub>>) -> ApiResult {
     blocking(state, Hub::logout).await
+}
+
+#[tauri::command]
+async fn list_personal_watches(
+    window: WebviewWindow,
+    state: State<'_, Arc<Hub>>,
+    member_id: String,
+    refresh: bool,
+) -> ApiResult {
+    if window.label() != "main" {
+        return Err(Failure::confirmation_required());
+    }
+    if refresh {
+        blocking(state, move |hub| hub.refresh_personal_watches(&member_id)).await
+    } else {
+        state.personal_watch_cache(&member_id, false)
+    }
+}
+
+#[tauri::command]
+fn list_personal_watch_hits(
+    window: WebviewWindow,
+    state: State<'_, Arc<Hub>>,
+    member_id: String,
+) -> ApiResult {
+    if window.label() != "main" {
+        return Err(Failure::confirmation_required());
+    }
+    state.personal_watch_cache(&member_id, true)
+}
+
+#[tauri::command]
+async fn quick_update_personal_watch(
+    window: WebviewWindow,
+    state: State<'_, Arc<Hub>>,
+    member_id: String,
+    watch_id: String,
+    expected_version: u64,
+    action: String,
+) -> ApiResult {
+    if window.label() != "main" {
+        return Err(Failure::confirmation_required());
+    }
+    if !matches!(action.as_str(), "pause" | "resume" | "digest") {
+        return Err(Failure::invalid_request());
+    }
+    blocking(state, move |hub| {
+        hub.change_personal_watch(&member_id, &watch_id, expected_version, &action)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn stop_personal_watch(
+    window: WebviewWindow,
+    state: State<'_, Arc<Hub>>,
+    member_id: String,
+    watch_id: String,
+    expected_version: u64,
+) -> ApiResult {
+    if window.label() != "main" {
+        return Err(Failure::confirmation_required());
+    }
+    blocking(state, move |hub| {
+        hub.change_personal_watch(&member_id, &watch_id, expected_version, "stop")
+    })
+    .await
+}
+
+#[tauri::command]
+async fn list_personal_approvals(
+    window: WebviewWindow,
+    state: State<'_, Arc<Hub>>,
+    member_id: String,
+    refresh: Option<bool>,
+) -> ApiResult {
+    if window.label() != "main" {
+        return Err(Failure::confirmation_required());
+    }
+    if refresh.unwrap_or(false) {
+        blocking(state, move |hub| hub.refresh_personal_approvals(&member_id)).await
+    } else {
+        state.list_personal_approvals(&member_id)
+    }
+}
+
+#[tauri::command]
+async fn confirm_personal_approval(
+    window: WebviewWindow,
+    state: State<'_, Arc<Hub>>,
+    member_id: String,
+    approval_id: String,
+    preview_sha256: String,
+    approval_nonce: String,
+) -> ApiResult {
+    if window.label() != "main" {
+        return Err(Failure::confirmation_required());
+    }
+    blocking(state, move |hub| {
+        hub.decide_personal_approval(
+            &member_id,
+            &approval_id,
+            true,
+            &serde_json::json!({
+                "previewSha256": preview_sha256, "approvalNonce": approval_nonce
+            }),
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+async fn reject_personal_approval(
+    window: WebviewWindow,
+    state: State<'_, Arc<Hub>>,
+    member_id: String,
+    approval_id: String,
+    preview_sha256: String,
+    approval_nonce: String,
+) -> ApiResult {
+    if window.label() != "main" {
+        return Err(Failure::confirmation_required());
+    }
+    blocking(state, move |hub| {
+        hub.decide_personal_approval(
+            &member_id,
+            &approval_id,
+            false,
+            &serde_json::json!({
+                "previewSha256": preview_sha256, "approvalNonce": approval_nonce
+            }),
+        )
+    })
+    .await
 }
 
 #[tauri::command]
@@ -557,6 +692,13 @@ fn main() {
             request_email_code,
             verify_email_code,
             logout,
+            list_personal_watches,
+            list_personal_watch_hits,
+            quick_update_personal_watch,
+            stop_personal_watch,
+            list_personal_approvals,
+            confirm_personal_approval,
+            reject_personal_approval,
             list_demands,
             complete_demand,
             cancel_demand,

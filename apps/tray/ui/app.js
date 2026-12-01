@@ -6,7 +6,7 @@ const appWindow = window.__TAURI__.window.getCurrentWindow()
 const $ = id => document.getElementById(id)
 
 let bootstrap
-let view = 'demands' // demands | detail | room | profile
+let view = 'demands'
 let selectedDemandId = null
 let selectedRoomId = null
 let revisionsOpen = false
@@ -31,6 +31,18 @@ let accountProfile = null
 let profileDemands = null
 let profileGrantsFresh = false
 let queuedWithdrawals = new Map()
+let approvals = []
+let refreshApprovalsOnEntry = false
+let refreshWatches = false
+let watchActions = new Set()
+let approvalActions = new Set()
+let approvalResult = null
+const approvalStatus = {
+  applied: '关注范围已更新', queued: '已确认，正在等待提交', submitting: '正在向校方提交',
+  booked: '预约成功', cancelled: '预约已取消', rejected: '已拒绝',
+  provider_pending: '已提交，等待校方审批', failed: '操作失败',
+  outcome_unknown: '校方结果待对账'
+}
 
 function node(tag, text, className) {
   const el = document.createElement(tag)
@@ -200,6 +212,8 @@ function renderShell() {
   $('view-detail').hidden = view !== 'detail'
   $('view-room').hidden = view !== 'room'
   $('view-profile').hidden = view !== 'profile'
+  $('view-approvals').hidden = view !== 'approvals'
+  $('view-watches').hidden = view !== 'watches'
   $('do-not-disturb').checked = Boolean(bootstrap.doNotDisturb)
   const anchor = $(view === 'profile' ? 'profile-sync-anchor' : 'demand-sync-anchor')
   const syncPanel = $('profile-sync-wrap')
@@ -209,6 +223,16 @@ function renderShell() {
 function setView(next, demandId = null, roomId = null) {
   if (next !== 'profile' && $('profile-confirm').open) $('profile-confirm').close('cancel')
   if (next !== 'detail' || demandId !== selectedDemandId) revisionsOpen = false
+  if (next === 'watches' && view !== next) {
+    refreshWatches = true
+    $('watch-items').replaceChildren()
+    $('watch-hits').replaceChildren()
+  }
+  if (next === 'approvals' && view !== next) {
+    refreshApprovalsOnEntry = true
+    approvals = []
+    renderApprovals()
+  }
   view = next
   if (demandId !== undefined) selectedDemandId = demandId
   if (roomId !== undefined) selectedRoomId = roomId
@@ -952,6 +976,139 @@ async function refreshAll() {
   renderShell()
 }
 
+function renderWatches(watches, hits) {
+  const states = { running: '运行中', device_offline: '设备离线', needs_consent: '需要授权', degraded: '运行受限' }
+  const rules = watches.filter(watch => watch.status !== 'stopped').map(watch => {
+    const card = node('article', null, 'spec-box approval-card')
+    const schedule = watch.deliveryMode === 'daily_digest' ? `每天 ${watch.digestTimeLocal} 汇总` : '即时提醒'
+    const expired = watch.expiresAt && Date.parse(watch.expiresAt) <= Date.now()
+    const status = expired ? '已过期' : watch.status === 'paused' ? '已暂停' : states[watch.runnerState] || watch.runnerState
+    card.append(node('h3', watch.title),
+      node('p', `${watch.source === 'outlook' ? 'Outlook' : 'X'} · ${status} · ${schedule}`, 'watch-status'))
+    if (watch.runnerMessage) card.append(node('p', watch.runnerMessage, 'muted'))
+    const actions = node('div', null, 'approval-actions')
+    const toggle = watch.status === 'paused' ? ['resume', '恢复'] : ['pause', '暂停']
+    for (const [action, label] of [toggle, ['digest', '每天 18:00 汇总'], ['stop', '停止']]) {
+      const button = node('button', label, 'btn compact')
+      button.type = 'button'
+      button.disabled = watchActions.has(watch.watchId)
+      button.addEventListener('click', () => changeWatch(watch, action, actions).catch(report))
+      actions.append(button)
+    }
+    card.append(actions)
+    return card
+  })
+  $('watch-items').replaceChildren(...(rules.length ? rules : [node('p', '暂无关注规则', 'muted')]))
+
+  const items = hits.map(hit => {
+    const card = node('article', null, 'spec-box approval-card')
+    const date = new Date(hit.receivedAt)
+    card.append(node('h3', hit.title), node('p', `${hit.source === 'outlook' ? 'Outlook' : 'X'} · ${date.toLocaleString()}`, 'muted'))
+    for (const text of [hit.from, hit.summary || hit.subject, hit.whyMatched]) {
+      if (text) card.append(node('p', text))
+    }
+    const copy = node('button', '复制 watchId / hitId', 'btn compact watch-copy')
+    copy.type = 'button'
+    copy.addEventListener('click', () => act(copy, async () => {
+      await navigator.clipboard.writeText(JSON.stringify({ watchId: hit.watchId, hitId: hit.hitId }))
+      copy.textContent = '已复制'
+    }))
+    card.append(copy)
+    return card
+  })
+  $('watch-hits').replaceChildren(...(items.length ? items : [node('p', '暂无命中', 'muted')]))
+}
+
+async function changeWatch(watch, action, controls) {
+  const pending = watchActions
+  if (pending.has(watch.watchId)) return
+  pending.add(watch.watchId)
+  for (const button of controls.children) button.disabled = true
+  const args = { memberId: bootstrap.member.id, watchId: watch.watchId, expectedVersion: watch.version }
+  try {
+    if (action === 'stop') await invoke('stop_personal_watch', args)
+    else await invoke('quick_update_personal_watch', { ...args, action })
+  } finally {
+    pending.delete(watch.watchId)
+    if (pending === watchActions && view === 'watches') {
+      for (const button of controls.children) button.disabled = false
+      refreshWatches = true
+      await sync()
+    }
+  }
+}
+
+function renderApprovals() {
+  const result = $('approval-result')
+  result.textContent = approvalResult?.message || ''
+  result.hidden = !result.textContent
+  const items = approvals.map(item => {
+    const preview = item.canonicalPreview
+    const expired = Date.parse(item.expiresAt) <= Date.now()
+    const card = node('article', null, 'spec-box approval-card')
+    card.append(node('h3', preview.title))
+    if (preview.action === 'watch_scope_expand') {
+      card.append(node('p', '扩大关注范围'))
+      const labels = { folders: '文件夹', senders: '发件人', includeBody: '读取正文预览',
+        subjectKeywords: '主题关键词', onlyUnread: '只读未读邮件', handles: '账号', keywords: '关键词' }
+      const display = value => Array.isArray(value) ? (value.join('、') || '不限')
+        : typeof value === 'boolean' ? (value ? '是' : '否') : JSON.stringify(value)
+      for (const [key, value] of Object.entries(preview.changes)) {
+        card.append(node('p', `${labels[key] || key} · ${display(preview.before[key])} → ${display(value)}`))
+      }
+    } else {
+      card.append(node('p', `${preview.action === 'cancel' ? '取消预约' : '预约会议室'} · ${preview.name} · ${preview.building}`),
+        node('p', `${preview.date} · ${preview.start}–${preview.end}（北京时间）`))
+    }
+    card.append(node('p', expired ? '确认已过期' : `确认截止 ${new Date(item.expiresAt).toLocaleString()}`, 'muted'))
+    const actions = node('div', null, 'approval-actions')
+    for (const [confirm, label] of [[false, '拒绝'], [true, '确认']]) {
+      const button = node('button', label, confirm ? 'btn primary compact' : 'btn compact')
+      button.type = 'button'
+      button.disabled = expired || approvalActions.has(item.id)
+      button.addEventListener('click', () => decideApproval(item, confirm).catch(report))
+      actions.append(button)
+    }
+    card.append(actions)
+    return card
+  })
+  $('approval-items').replaceChildren(...(items.length ? items : [node('p', '暂无待确认操作', 'muted')]))
+}
+
+async function decideApproval(item, confirm) {
+  const pending = approvalActions
+  if (pending.has(item.id)) return
+  pending.add(item.id)
+  const current = approvalResult = { id: item.id, message: '正在处理…' }
+  renderApprovals()
+  try {
+    const result = await invoke(confirm ? 'confirm_personal_approval' : 'reject_personal_approval', {
+      memberId: bootstrap.member.id,
+      approvalId: item.id,
+      previewSha256: item.previewSha256,
+      approvalNonce: item.approvalNonce
+    })
+    if (pending !== approvalActions) return
+    approvals = approvals.filter(approval => approval.id !== item.id)
+    if (!current.eventStatus) current.message = approvalStatus[result.status]
+  } catch (error) {
+    if (pending !== approvalActions) return
+    const messages = {
+      approval_expired: '确认已过期，请重新发起操作。',
+      approval_already_decided: '此操作已处理。',
+      approval_preview_mismatch: '预览已变化，请重新打开审批。',
+      confirmation_required: '当前托盘未配置设备确认凭据。'
+    }
+    current.message = messages[error?.code] || error?.message || '操作失败，请重试'
+    if (['approval_expired', 'approval_already_decided', 'approval_preview_mismatch'].includes(error?.code)) {
+      approvals = approvals.filter(approval => approval.id !== item.id)
+    }
+  } finally {
+    pending.delete(item.id)
+    if (pending === approvalActions) renderApprovals()
+  }
+}
+
 async function sync(update, force = false) {
   pendingEvents.push(...(update?.events || []))
   pendingRefresh ||= force || Boolean(update?.refreshLists)
@@ -976,6 +1133,12 @@ async function sync(update, force = false) {
     profileDemands = null
     profileGrantsFresh = false
     queuedWithdrawals.clear()
+    approvals = []
+    approvalActions = new Set()
+    watchActions = new Set()
+    refreshWatches = true
+    approvalResult = null
+    renderApprovals()
     if ($('profile-confirm').open) $('profile-confirm').close('cancel')
     renderAccountProfile()
     chat = null
@@ -993,8 +1156,39 @@ async function sync(update, force = false) {
   }
 
   if (navigated) {
-    const targetView = ['demands', 'detail', 'room', 'profile'].includes(next.activeView) ? next.activeView : 'demands'
+    const targetView = ['demands', 'detail', 'room', 'profile', 'approvals', 'watches'].includes(next.activeView) ? next.activeView : 'demands'
     setView(targetView, next.demandId || null, next.roomId || null)
+  }
+
+  for (const event of events) {
+    const update = event.data
+    if (['booking.updated', 'watch.updated'].includes(event.type) && approvalResult && update?.approvalId === approvalResult.id) {
+      const message = approvalStatus[update.status]
+      if (message) Object.assign(approvalResult, { message, eventStatus: true })
+    }
+  }
+
+  if (view === 'watches') {
+    const refresh = refreshWatches
+    const memberId = next.member.id
+    const { watches } = await invoke('list_personal_watches', { memberId, refresh })
+    const { hits } = await invoke('list_personal_watch_hits', { memberId })
+    if (revision !== syncRevision || view !== 'watches') return
+    refreshWatches = false
+    renderWatches(watches, hits)
+    renderShell()
+    return
+  }
+
+  if (view === 'approvals') {
+    const refresh = refreshApprovalsOnEntry
+    refreshApprovalsOnEntry = false
+    const result = await invoke('list_personal_approvals', { memberId: next.member.id, refresh })
+    if (revision !== syncRevision || view !== 'approvals') return
+    approvals = result.approvals
+    renderApprovals()
+    renderShell()
+    return
   }
 
   const [{ submissions }, profileSync] = await Promise.all([
@@ -1012,7 +1206,8 @@ async function sync(update, force = false) {
     return
   }
 
-  const onlyChatMessages = !refresh && !accountChanged && !navigated && events.length > 0 && events.every(e => e.type === 'room.message')
+  const clubEvents = events.filter(event => !['approval.requested', 'booking.updated', 'watch.triggered', 'watch.updated'].includes(event.type))
+  const onlyChatMessages = !refresh && !accountChanged && !navigated && clubEvents.length > 0 && clubEvents.every(e => e.type === 'room.message')
   if (onlyChatMessages) {
     renderShell()
     if (view === 'room' && chat) await loadMessages()
@@ -1021,7 +1216,7 @@ async function sync(update, force = false) {
     return
   }
 
-  if (refresh || accountChanged || navigated || events.length) {
+  if (refresh || accountChanged || navigated || clubEvents.length) {
     await refreshAll()
   } else {
     renderShell()
@@ -1048,6 +1243,30 @@ document.addEventListener('click', event => {
 })
 
 /* Navigation & Actions */
+$('open-watches').addEventListener('click', () => {
+  closeAccountMenu()
+  setView('watches')
+  rememberView()
+  sync().catch(report)
+})
+$('watches-back').addEventListener('click', () => {
+  setView('demands')
+  rememberView()
+  renderDemandsHome()
+  sync(undefined, true).catch(report)
+})
+$('open-approvals').addEventListener('click', () => {
+  closeAccountMenu()
+  setView('approvals')
+  rememberView()
+  sync().catch(report)
+})
+$('approvals-back').addEventListener('click', () => {
+  setView('demands')
+  rememberView()
+  renderDemandsHome()
+  sync(undefined, true).catch(report)
+})
 $('open-profile').addEventListener('click', () => {
   closeAccountMenu()
   setView('profile')

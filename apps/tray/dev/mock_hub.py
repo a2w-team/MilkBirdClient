@@ -1,27 +1,23 @@
-"""In-memory Hub for the tray developer preview."""
+"""Loopback Hub for the Tray developer preview."""
 from copy import deepcopy
-from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import argparse
 import json
+import os
+from pathlib import Path
 import re
 import secrets
 from threading import Condition
 from time import monotonic
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
+
+from personal_hub import MockError, PersonalStore, sha256, timestamp
+from apps.mcp.booking_provider import HkustgzBookingProvider, MockRoomProvider
 
 DOMAINS = ("hkust-gz.edu.cn", "connect.hkust-gz.edu.cn")
 CODE = "123456"
 CODE_TTL = 600
 
-
-def timestamp(**offset):
-    return (datetime.now(timezone.utc) + timedelta(**offset)).isoformat(timespec="seconds")
-
-
-class MockError(Exception):
-    def __init__(self, status, code):
-        self.status = status
-        self.code = code
 
 
 class Demo:
@@ -90,7 +86,7 @@ class Demo:
 
     def emit(self, kind, **payload):
         self.events.append({
-            "seq": len(self.events) + 1, "type": kind,
+            "type": kind,
             "createdAt": timestamp(), "payload": deepcopy(payload),
         })
 
@@ -216,14 +212,83 @@ class Demo:
 
 
 class MockHub(ThreadingHTTPServer):
-    def __init__(self):
-        super().__init__(("127.0.0.1", 0), Handler)
+    def __init__(self, port=0, db=":memory:", *, provider=None, confirmation_secret="",
+                 approval_ttl=300, quote_ttl=120, timeout_rooms=(), bind_and_activate=True):
+        self.personal = None
+        super().__init__(("127.0.0.1", port), Handler, bind_and_activate=bind_and_activate)
         self.changed = Condition()
         self.codes = {}
-        self.sessions = {}
         self.demos = {}
+        self.mock_provider = MockRoomProvider(db, timeout_rooms=timeout_rooms) if provider is None else None
+        self.personal = PersonalStore(
+            db, provider or self.mock_provider, self.changed, confirmation_secret, approval_ttl, quote_ttl
+        )
 
-    def dispatch(self, method, path, query, body, token):
+    def server_close(self):
+        super().server_close()
+        if self.personal is None or self.personal.closed:
+            return
+        self.personal.close()
+        if self.mock_provider:
+            self.mock_provider.close()
+
+    def demo(self, member):
+        if member["id"] not in self.demos:
+            demo = self.demos[member["id"]] = Demo(member)
+            if self.personal.db.execute("SELECT 1 FROM events WHERE member = ? LIMIT 1",
+                                        (member["id"],)).fetchone():
+                demo.events.clear()
+            self.flush_demo_events(demo)
+        return self.demos[member["id"]]
+
+    def flush_demo_events(self, demo):
+        for event in demo.events:
+            self.personal.emit(demo.member["id"], event["type"], event["payload"], event["createdAt"])
+        demo.events.clear()
+
+    def member(self, token_hash):
+        row = self.personal.db.execute("SELECT member FROM sessions WHERE token_hash = ?", (token_hash,)).fetchone()
+        if row is None:
+            raise MockError(401, "unauthorized")
+        return json.loads(row["member"])
+
+    def dispatch(self, method, path, query, body, token, confirmation):
+        token_hash = sha256(token)
+        if method == "POST" and path == ["personal", "meeting-rooms", "search"]:
+            with self.changed:
+                member = self.member(token_hash)["id"]
+            slot, rooms = self.personal.search(member, body)
+            with self.changed, self.personal.db:
+                self.member(token_hash)
+                return 200, self.personal.issue_quotes(member, slot, rooms)
+        if method == "GET" and path == ["events"]:
+            try:
+                after = max(0, int(query.get("after", ["0"])[0]))
+                wait = max(0, min(25, int(query.get("wait", ["0"])[0])))
+            except ValueError as error:
+                raise MockError(400, "invalid_request") from error
+            if after >= 2**63:
+                raise MockError(400, "invalid_request")
+            with self.changed:
+                member = self.member(token_hash)["id"]
+                self.changed.wait_for(lambda: self.personal.closed or self.personal.latest_seq() > after
+                                      or not self.personal.db.execute(
+                                          "SELECT 1 FROM sessions WHERE token_hash = ?", (token_hash,)
+                                      ).fetchone(), wait)
+                if self.personal.closed:
+                    raise MockError(503, "server_unavailable")
+                self.member(token_hash)
+                return 200, self.personal.events(member, after)
+
+        with self.changed:
+            with self.personal.db:
+                result = self.dispatch_transaction(method, path, query, body, token_hash, confirmation)
+            if method != "GET":
+                self.changed.notify_all()
+            return result
+
+    def dispatch_transaction(self, method, path, query, body, token_hash, confirmation):
+        db = self.personal.db
         if method == "POST" and path in (["auth", "email", "code"], ["auth", "email", "verify"]):
             email = str(body.get("email", "")).strip().lower()
             local, _, domain = email.partition("@")
@@ -231,33 +296,64 @@ class MockHub(ThreadingHTTPServer):
                 raise MockError(400, "invalid_campus_email")
             if path[-1] == "code":
                 self.codes[email] = monotonic() + CODE_TTL
-                return {"sent": True, "expiresInSeconds": CODE_TTL, "devCode": CODE}
+                return 200, {"sent": True, "expiresInSeconds": CODE_TTL, "devCode": CODE}
             if body.get("code") != CODE or self.codes.get(email, 0) <= monotonic():
                 raise MockError(401, "invalid_or_expired_code")
             del self.codes[email]
-            if email not in self.demos:
-                name = str(body.get("displayName") or "").strip() or local
-                self.demos[email] = Demo({"id": "mock-" + email, "email": email, "displayName": name})
+            name = str(body.get("displayName") or "").strip() or local
+            member = self.demo({"id": "mock-" + email, "email": email, "displayName": name}).member
             token = "mock_" + secrets.token_urlsafe(24)
-            self.sessions[token] = self.demos[email]
-            return {"token": token, "member": self.demos[email].member}
+            db.execute("INSERT INTO sessions VALUES (?, ?)", (sha256(token), json.dumps(member)))
+            return 200, {"token": token, "member": member}
 
-        demo = self.sessions.get(token)
-        if demo is None:
-            raise MockError(401, "unauthorized")
-        if method == "GET" and path == ["me"]:
-            return {"member": demo.member}
-        if method == "POST" and path == ["auth", "logout"]:
-            del self.sessions[token]
-            return {"ok": True}
-        if method == "GET" and path == ["events"]:
-            after = max(0, int(query.get("after", ["0"])[0]))
-            wait = max(0, min(25, int(query.get("wait", ["0"])[0])))
-            self.changed.wait_for(lambda: len(demo.events) > after or token not in self.sessions, wait)
-            if token not in self.sessions:
-                raise MockError(401, "unauthorized")
-            return {"events": demo.events[after:], "lastSeq": len(demo.events)}
-        return demo.dispatch(method, path, query, body)
+        member = self.member(token_hash)
+        member_id = member["id"]
+        match method, path:
+            case ("GET", ["me"]):
+                return 200, {"member": member}
+            case ("POST", ["auth", "logout"]):
+                db.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))
+                return 200, {"ok": True}
+            case ("POST", ["personal", "meeting-bookings"]):
+                return 202, self.personal.request(member_id, "book", body)
+            case ("POST", ["personal", "meeting-bookings", booking, "cancel"]):
+                return 202, self.personal.request(member_id, "cancel", body, booking)
+            case ("GET", ["personal", "operations", operation]):
+                return 200, self.personal.get_operation(member_id, operation)
+            case ("GET", ["personal", "approvals"]):
+                return 200, self.personal.list_approvals(member_id)
+            case ("POST", ["personal", "approvals", approval, ("confirm" | "reject") as decision]):
+                result = self.personal.decide(member_id, approval, decision, body, confirmation)
+                return (202 if result["status"] == "queued" else 200), result
+            case ("POST", ["personal", "watches", ("outlook" | "x") as source]):
+                return 201, self.personal.watches.create(member_id, source, body)
+            case ("GET", ["personal", "watches"]):
+                return 200, self.personal.watches.list(member_id, query)
+            case ("PATCH", ["personal", "watches", watch_id]):
+                return self.personal.watches.update(member_id, watch_id, body)
+            case ("POST", ["personal", "watches", watch_id, "stop"]):
+                return 200, self.personal.watches.stop(member_id, watch_id, body)
+            case ("GET", ["personal", "watch-hits"]):
+                return 200, self.personal.watches.hits(member_id, query)
+            case ("POST", ["personal", "watches", watch_id,
+                           ("report-hits" | "runner-state" | "flush-digest") as action]):
+                return 200, self.runner_action(member_id, watch_id, action, body, confirmation)
+            case _:
+                demo = self.demo(member)
+                result = demo.dispatch(method, path, query, body)
+                self.flush_demo_events(demo)
+                return 200, result
+
+
+    def runner_action(self, member, watch_id, action, body, secret):
+        self.personal.require_device(secret)
+        watches = self.personal.watches
+        if action == "flush-digest":
+            if body:
+                raise MockError(400, "invalid_request")
+            return watches.flush(member, watch_id)
+        handler = watches.report if action == "report-hits" else watches.runner_state
+        return handler(member, watch_id, body)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -265,6 +361,9 @@ class Handler(BaseHTTPRequestHandler):
         self.handle_api()
 
     def do_POST(self):
+        self.handle_api()
+
+    def do_PATCH(self):
         self.handle_api()
 
     def handle_api(self):
@@ -279,13 +378,14 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(size)) if size else {}
             if not isinstance(body, dict):
                 raise MockError(400, "invalid_request")
-            token = self.headers.get("Authorization", "").removeprefix("Bearer ")
-            path = url.path.removeprefix("/api/v1/").split("/")
-            with self.server.changed:
-                result = self.server.dispatch(self.command, path, parse_qs(url.query), body, token)
-                encoded = json.dumps(result, ensure_ascii=False).encode()
-                if self.command == "POST":
-                    self.server.changed.notify_all()
+            auth = self.headers.get("Authorization", "")
+            token = auth.removeprefix("Bearer ") if auth.startswith("Bearer ") else ""
+            path = [unquote(part) for part in url.path.removeprefix("/api/v1/").split("/")]
+            confirmation = self.headers.get("X-MilkBird-Device-Confirmation", "")
+            keep_blank = path in (["events"], ["personal", "watches"], ["personal", "watch-hits"])
+            query = parse_qs(url.query, keep_blank_values=keep_blank)
+            status, result = self.server.dispatch(self.command, path, query, body, token, confirmation)
+            encoded = json.dumps(result, ensure_ascii=False).encode()
         except MockError as error:
             status = error.status
             encoded = json.dumps({"error": error.code}).encode()
@@ -305,3 +405,52 @@ class Handler(BaseHTTPRequestHandler):
         # Long-poll requests otherwise fill the launcher terminal.
         if urlsplit(self.path).path != "/api/v1/events":
             super().log_message(fmt, *args)
+
+
+def add_booking_args(parser):
+    parser.add_argument("--booking-checkout", type=Path, help="local checkout containing booking_client.py")
+    parser.add_argument("--booking-session-dir", type=Path, help="directory for the local .token.json and .session.json")
+    parser.add_argument("--booking-member", help="only this Mock Hub member may use the local SSO session")
+
+
+def validate_booking_args(parser, args):
+    options = (args.booking_checkout, args.booking_member, args.booking_session_dir)
+    if any(options) and not all(options):
+        parser.error("use --booking-checkout, --booking-member and --booking-session-dir together")
+
+
+def booking_provider(args):
+    if args.booking_checkout:
+        return HkustgzBookingProvider.from_checkout(
+            args.booking_member, args.booking_checkout, args.booking_session_dir
+        )
+    return None
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", type=int, default=0)
+    parser.add_argument("--db", default=":memory:", help="persist Personal data and event sequence in SQLite")
+    parser.add_argument("--approval-ttl", type=int, default=300)
+    parser.add_argument("--quote-ttl", type=int, default=120)
+    parser.add_argument("--mock-timeout-room", action="append", default=[])
+    add_booking_args(parser)
+    args = parser.parse_args()
+    validate_booking_args(parser, args)
+    if args.approval_ttl < 1 or args.quote_ttl < 1:
+        parser.error("TTLs must be positive")
+    provider = booking_provider(args)
+    secret = os.environ.get("MILKBIRD_DEVICE_CONFIRMATION_SECRET", "")
+    os.umask(0o077)
+    with MockHub(args.port, args.db, provider=provider, confirmation_secret=secret,
+                 approval_ttl=args.approval_ttl, quote_ttl=args.quote_ttl,
+                 timeout_rooms=args.mock_timeout_room) as hub:
+        print(f"http://127.0.0.1:{hub.server_port}", flush=True)
+        hub.serve_forever()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass

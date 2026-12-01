@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 use std::io;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 #[derive(Default, Clone, Serialize)]
@@ -24,6 +24,8 @@ pub enum View {
     Detail,
     Room,
     Profile,
+    Approvals,
+    Watches,
 }
 
 #[derive(Clone, Serialize)]
@@ -36,6 +38,10 @@ pub struct Notice {
     target: Target,
     #[serde(skip)]
     room_ready_unread: bool,
+    #[serde(skip)]
+    personal_approval: Option<String>,
+    #[serde(skip)]
+    watch: bool,
 }
 
 #[derive(Default, Clone, Serialize)]
@@ -59,6 +65,9 @@ struct Runtime {
     navigation_id: u64,
     seen_notices: HashSet<(String, String)>,
     notification_state_dirty: bool,
+    approvals: Vec<Value>,
+    watches: Vec<Value>,
+    watch_hits: Vec<Value>,
 }
 
 impl Runtime {
@@ -253,6 +262,8 @@ impl Runtime {
         }
         let mut target = notice.target.clone();
         let room_ready_unread = std::mem::take(&mut notice.room_ready_unread);
+        let personal_approval = notice.personal_approval.is_some();
+        let watch = notice.watch;
         if let Some(room_id) = &target.room_id {
             self.mark_room_read(room_id, target.demand_id.as_deref());
             if target.demand_id.is_none() {
@@ -265,6 +276,11 @@ impl Runtime {
             self.mark_demand_read(demand_id);
         }
         self.navigate(target);
+        if personal_approval {
+            self.active_view = View::Approvals;
+        } else if watch {
+            self.active_view = View::Watches;
+        }
         true
     }
 
@@ -276,6 +292,8 @@ impl Runtime {
             body: body.into(),
             target,
             room_ready_unread: false,
+            personal_approval: None,
+            watch: false,
         });
     }
 
@@ -342,6 +360,41 @@ impl Runtime {
         let data = &event.data;
         let demand_id = string_field(data, "demandId");
         match event.kind.as_str() {
+            "watch.triggered" => {
+                let count = data["count"].as_u64().unwrap_or(1);
+                self.notify(
+                    "关注与提醒",
+                    &format!("{count} 条关注命中 · 点击查看"),
+                    Target::default(),
+                );
+                self.last_notice.as_mut().expect("watch notice").watch = true;
+            }
+            "approval.requested" => {
+                let Some(approval_id) = string_field(data, "approvalId") else {
+                    return false;
+                };
+                let Some(approval) = self
+                    .approvals
+                    .iter()
+                    .find(|approval| approval["id"] == approval_id)
+                else {
+                    return false;
+                };
+                let action = match approval["canonicalPreview"]["action"].as_str() {
+                    Some("cancel") => "取消预约",
+                    Some("watch_scope_expand") => "扩大关注范围",
+                    _ => "预约会议室",
+                };
+                self.notify(
+                    "待确认操作",
+                    &format!("{action} · 点击查看详情"),
+                    Target::default(),
+                );
+                self.last_notice
+                    .as_mut()
+                    .expect("approval notice")
+                    .personal_approval = Some(approval_id);
+            }
             "demand.response" => {
                 let Some(demand_id) = demand_id else {
                     return false;
@@ -466,6 +519,17 @@ impl Runtime {
         true
     }
 
+    fn dismiss_stale_approval_notice(&mut self) {
+        if let Some(id) = self
+            .last_notice
+            .as_ref()
+            .and_then(|notice| notice.personal_approval.as_deref())
+            && !self.approvals.iter().any(|approval| approval["id"] == id)
+        {
+            self.last_notice = None;
+        }
+    }
+
     fn receive_events(
         &mut self,
         events: &mut Vec<Event>,
@@ -551,6 +615,9 @@ pub struct Hub {
     outbox: Mutex<Outbox>,
     runtime: Mutex<Runtime>,
     changed: Condvar,
+    tool_login_gate: RwLock<()>,
+    personal_sync: Mutex<()>,
+    device_confirmation: Option<String>,
     publish: Box<dyn Fn(Update) + Send + Sync>,
 }
 
@@ -573,6 +640,13 @@ impl Hub {
             outbox: Mutex::new(outbox),
             runtime: Mutex::new(runtime),
             changed: Condvar::new(),
+            tool_login_gate: RwLock::new(()),
+            personal_sync: Mutex::new(()),
+            // shortcut: loopback dev provisioning. Upgrade to macOS Keychain + LAContext
+            // or Hub same-origin WebAuthn for production confirmation.
+            device_confirmation: std::env::var("MILKBIRD_DEVICE_CONFIRMATION_SECRET")
+                .ok()
+                .filter(|secret| !secret.is_empty()),
             publish: Box::new(publish),
         }
     }
@@ -607,6 +681,250 @@ impl Hub {
         })
     }
 
+    pub fn with_tool_member(
+        &self,
+        expected: Option<&str>,
+        call: impl FnOnce() -> ApiResult,
+    ) -> ApiResult {
+        let Some(expected) = expected else {
+            return call();
+        };
+        // While a bound tool is running, logout can invalidate its session, but login cannot
+        // replace it before a legacy action captures its authenticated session.
+        let _gate = self.tool_login_gate.read().expect("tool login gate");
+        let check = || self.session.matches_member(expected);
+        if !check() {
+            return Err(Failure::session_changed());
+        }
+        let result = call();
+        if !check() {
+            return Err(Failure::session_changed());
+        }
+        result
+    }
+
+    pub fn personal_memory(&self, patch: Option<&Value>) -> ApiResult {
+        let _runtime = self.runtime.lock().expect("hub state");
+        let session = self.session.get().ok_or_else(Failure::login_required)?;
+        crate::personal_memory::access(
+            &self.session.personal_memory_path(),
+            &session.member.id,
+            patch,
+        )
+    }
+
+    pub fn personal_watch_cache(&self, member_id: &str, hits: bool) -> ApiResult {
+        let runtime = self.runtime.lock().expect("hub state");
+        if !self.session.matches_member(member_id) {
+            return Err(Failure::session_changed());
+        }
+        Ok(if hits {
+            json!({"hits": runtime.watch_hits})
+        } else {
+            json!({"watches": runtime.watches})
+        })
+    }
+
+    fn set_watch_cache(runtime: &mut Runtime, inbox: &(Value, Value)) -> ApiResult<()> {
+        let watches = inbox.0.as_array().ok_or_else(Failure::invalid_response)?;
+        let hits = inbox.1.as_array().ok_or_else(Failure::invalid_response)?;
+        runtime.watches.clone_from(watches);
+        runtime.watch_hits.clone_from(hits);
+        Ok(())
+    }
+
+    pub fn refresh_personal_watches(&self, member_id: &str) -> ApiResult {
+        let _sync = self.personal_sync.lock().expect("personal sync");
+        let (generation, session) = {
+            let runtime = self.runtime.lock().expect("hub state");
+            let session = self
+                .session
+                .get()
+                .filter(|session| session.member.id == member_id)
+                .ok_or_else(Failure::session_changed)?;
+            (runtime.generation, session)
+        };
+        self.load_watch_cache(generation, &session, Api::watch_inbox)
+    }
+
+    fn load_watch_cache(
+        &self,
+        generation: u64,
+        session: &Session,
+        load: impl FnOnce(&Api, &str) -> ApiResult<(Value, Value)>,
+    ) -> ApiResult {
+        let inbox = match load(&self.api, &session.token) {
+            Err(error) if error.unauthorized => {
+                self.expire(generation)?;
+                return Err(Failure::login_required());
+            }
+            result => result?,
+        };
+        let mut runtime = self.runtime.lock().expect("hub state");
+        if generation != runtime.generation {
+            return Err(Failure::session_changed());
+        }
+        Self::set_watch_cache(&mut runtime, &inbox)?;
+        Ok(json!({"watches": runtime.watches}))
+    }
+
+    fn sync_watch_events(
+        &self,
+        generation: u64,
+        session: &Session,
+        after: u64,
+        events: &[Event],
+        load: impl FnOnce(&Api, &str) -> ApiResult<(Value, Value)>,
+    ) -> ApiResult<()> {
+        if events.iter().any(|event| {
+            event.seq > after && matches!(event.kind.as_str(), "watch.triggered" | "watch.updated")
+        }) {
+            let _sync = self.personal_sync.lock().expect("personal sync");
+            self.load_watch_cache(generation, session, load)?;
+        }
+        Ok(())
+    }
+
+    pub fn change_personal_watch(
+        &self,
+        member_id: &str,
+        id: &str,
+        version: u64,
+        action: &str,
+    ) -> ApiResult {
+        self.authenticated_session(
+            |api, session| {
+                if session.member.id != member_id {
+                    return Err(Failure::session_changed());
+                }
+                let token = &session.token;
+                let patch = match action {
+                    "pause" => json!({"expectedVersion": version, "status": "paused"}),
+                    "resume" => json!({"expectedVersion": version, "status": "active"}),
+                    "digest" => json!({"expectedVersion": version, "deliveryMode": "daily_digest", "digestTimeLocal": "18:00"}),
+                    "stop" => return api.stop_watch(token, id, &json!({"expectedVersion": version})),
+                    _ => return Err(Failure::invalid_request()),
+                };
+                api.update_watch(token, id, &patch)
+            },
+            |_, _, _| None,
+        )
+    }
+
+    pub fn list_personal_approvals(&self, member_id: &str) -> ApiResult {
+        let runtime = self.runtime.lock().expect("hub state");
+        if !self.session.matches_member(member_id) {
+            return Err(Failure::session_changed());
+        }
+        Ok(json!({ "approvals": runtime.approvals }))
+    }
+
+    pub fn refresh_personal_approvals(&self, member_id: &str) -> ApiResult {
+        self.refresh_personal_approvals_with(member_id, Api::personal_approvals)
+    }
+
+    fn refresh_personal_approvals_with(
+        &self,
+        member_id: &str,
+        load: impl FnOnce(&Api, &str) -> ApiResult<Vec<Value>>,
+    ) -> ApiResult {
+        let _sync = self.personal_sync.lock().expect("personal sync");
+        let approvals = self.authenticated_session(
+            |api, session| {
+                if session.member.id != member_id {
+                    return Err(Failure::session_changed());
+                }
+                match load(api, &session.token) {
+                    // Older Hubs have no Personal routes.
+                    Err(error) if error.code == "not_found" => Ok(Vec::new()),
+                    result => result,
+                }
+            },
+            |runtime, approvals, _| {
+                runtime.approvals.clone_from(approvals);
+                runtime.dismiss_stale_approval_notice();
+                Some(Update::default())
+            },
+        )?;
+        Ok(json!({ "approvals": approvals }))
+    }
+
+    pub fn decide_personal_approval(
+        &self,
+        member_id: &str,
+        id: &str,
+        confirm: bool,
+        proof: &Value,
+    ) -> ApiResult {
+        self.decide_personal_approval_with(member_id, id, |api, token| {
+            api.decide_personal_approval(
+                token,
+                self.device_confirmation.as_deref(),
+                id,
+                confirm,
+                proof,
+            )
+        })
+    }
+
+    fn decide_personal_approval_with(
+        &self,
+        member_id: &str,
+        id: &str,
+        decide: impl FnOnce(&Api, &str) -> ApiResult,
+    ) -> ApiResult {
+        let _sync = self.personal_sync.lock().expect("personal sync");
+        self.authenticated_session(
+            |api, session| {
+                if session.member.id != member_id {
+                    return Err(Failure::session_changed());
+                }
+                let result = decide(api, &session.token);
+                // Apply the cache effect even though the caller receives this error.
+                if result.as_ref().is_err_and(|error| {
+                    matches!(
+                        error.code.as_str(),
+                        "approval_expired"
+                            | "approval_already_decided"
+                            | "approval_preview_mismatch"
+                    )
+                }) {
+                    return Ok(result);
+                }
+                result.map(Ok)
+            },
+            |runtime, _, _| {
+                runtime.approvals.retain(|approval| approval["id"] != id);
+                runtime.dismiss_stale_approval_notice();
+                Some(Update::default())
+            },
+        )?
+    }
+
+    fn sync_personal_approvals(
+        &self,
+        generation: u64,
+        session: &Session,
+        startup: bool,
+    ) -> ApiResult<()> {
+        let _sync = self.personal_sync.lock().expect("personal sync");
+        let approvals = match self.api.personal_approvals(&session.token) {
+            // Older Hubs have no Personal routes.
+            Err(error) if startup && error.code == "not_found" => Vec::new(),
+            result => result?,
+        };
+        let mut runtime = self.runtime.lock().expect("hub state");
+        if runtime.generation != generation {
+            return Err(Failure::session_changed());
+        }
+        runtime.approvals = approvals;
+        runtime.dismiss_stale_approval_notice();
+        if startup {
+            (self.publish)(Update::default());
+        }
+        Ok(())
+    }
+
     pub fn request_code(&self, email: &str) -> ApiResult {
         self.api.request_code(email.trim())
     }
@@ -623,9 +941,10 @@ impl Hub {
             code.trim(),
             display_name.map(str::trim).filter(|name| !name.is_empty()),
         )?;
+        let _gate = self.tool_login_gate.write().expect("tool login gate");
         let mut runtime = self.runtime.lock().expect("hub state");
         if runtime.generation != generation || self.session.get().is_some() {
-            return Err(Failure::new("session_changed", "登录状态已变化。"));
+            return Err(Failure::session_changed());
         }
         let member = session.member.clone();
         self.session
@@ -716,7 +1035,7 @@ impl Hub {
         let result = call(&self.api, &session);
         let mut runtime = self.runtime.lock().expect("hub state");
         if runtime.generation != generation {
-            return Err(Failure::new("session_changed", "登录状态已变化。"));
+            return Err(Failure::session_changed());
         }
         if result.as_ref().is_err_and(|error| error.unauthorized) {
             self.clear_session(&mut runtime)?;
@@ -1039,7 +1358,7 @@ impl Hub {
         let mut runtime = self.runtime.lock().expect("hub state");
         if runtime.navigation_id == navigation_id && self.session.get().is_some() {
             let (demand_id, room_id) = match view {
-                View::Demands | View::Profile => (None, None),
+                View::Demands | View::Profile | View::Approvals | View::Watches => (None, None),
                 View::Detail => (demand_id, None),
                 View::Room => {
                     let demand_id = demand_id.or_else(|| {
@@ -1068,6 +1387,7 @@ impl Hub {
 
     fn poll_events(&self) {
         let mut validate_restored = true;
+        let mut approvals_generation = None;
         loop {
             let (generation, after, session) = {
                 let mut runtime = self.runtime.lock().expect("hub state");
@@ -1090,6 +1410,18 @@ impl Hub {
                     continue;
                 }
             }
+            // Legacy deployments have no Personal setup. In this slice the device secret
+            // enables initial sync; a Personal event always triggers a refresh.
+            if self.device_confirmation.is_some() && approvals_generation != Some(generation) {
+                match self.sync_personal_approvals(generation, &session, true) {
+                    Ok(()) => approvals_generation = Some(generation),
+                    Err(error) if error.unauthorized => {
+                        self.invalidate_polled_session(generation);
+                        continue;
+                    }
+                    Err(_) => {}
+                }
+            }
             self.flush_submissions();
             let started = Instant::now();
             match self.api.events(&session.token, after) {
@@ -1098,17 +1430,57 @@ impl Hub {
                     last_seq,
                 }) => {
                     events.sort_by_key(|event| event.seq);
-                    let mut revocations = events.iter()
-                        .filter(|event| matches!(event.kind.as_str(), "profile.modeling.revoked" | "profile.inference.changed"))
+                    let mut revocations = events
+                        .iter()
+                        .filter(|event| {
+                            matches!(
+                                event.kind.as_str(),
+                                "profile.modeling.revoked" | "profile.inference.changed"
+                            )
+                        })
                         .map(|event| (event.kind.as_str(), &event.data))
                         .peekable();
                     if revocations.peek().is_some() {
-                        let updated = self.outbox.lock().expect("demand outbox")
-                            .profiles.observe_profile_changes(&self.api, &session, revocations);
+                        let updated = self
+                            .outbox
+                            .lock()
+                            .expect("demand outbox")
+                            .profiles
+                            .observe_profile_changes(&self.api, &session, revocations);
                         if updated.is_err() {
                             self.wait_to_retry(generation, Duration::from_secs(2));
                             continue;
                         }
+                    }
+                    let refresh_approvals = events.iter().any(|event| {
+                        event.seq > after
+                            && matches!(
+                                event.kind.as_str(),
+                                "approval.requested" | "booking.updated"
+                            )
+                            || event.seq > after
+                                && event.kind == "watch.updated"
+                                && event.data["approvalId"].is_string()
+                    });
+                    if refresh_approvals {
+                        if let Err(error) =
+                            self.sync_personal_approvals(generation, &session, false)
+                        {
+                            if error.unauthorized {
+                                self.invalidate_polled_session(generation);
+                            } else {
+                                self.wait_to_retry(generation, Duration::from_secs(2));
+                            }
+                            continue;
+                        }
+                        approvals_generation = Some(generation);
+                    }
+                    if self
+                        .sync_watch_events(generation, &session, after, &events, Api::watch_inbox)
+                        .is_err()
+                    {
+                        self.wait_to_retry(generation, Duration::from_secs(2));
+                        continue;
                     }
                     let mut runtime = self.runtime.lock().expect("hub state");
                     if runtime.generation != generation {
@@ -1119,7 +1491,10 @@ impl Hub {
                     self.persist_notification_state(&mut runtime);
                     if !events.is_empty() {
                         let refresh_lists = events.iter().any(|event| {
-                            matches!(event.kind.as_str(), "room.updated" | "match.updated" | "demand.updated")
+                            matches!(
+                                event.kind.as_str(),
+                                "room.updated" | "match.updated" | "demand.updated"
+                            )
                         });
                         (self.publish)(Update {
                             events,
@@ -1202,6 +1577,208 @@ mod tests {
             "demands": runtime.unread_by_demand,
             "rooms": runtime.unread_by_room,
         })
+    }
+
+    fn personal_test_hub(dir: &TestDir) -> Hub {
+        let store = SessionStore::open(dir.path()).unwrap();
+        store
+            .set(Session {
+                token: "fixture-token".into(),
+                member: Member {
+                    id: "member".into(),
+                    email: "member@hkust-gz.edu.cn".into(),
+                    display_name: "Member".into(),
+                },
+            })
+            .unwrap();
+        Hub::new(
+            Api::new("http://127.0.0.1:1").unwrap(),
+            store,
+            Outbox::open(dir.path()).unwrap(),
+            |_| {},
+        )
+    }
+
+    #[test]
+    fn stale_approval_decisions_remove_the_card_and_notice_but_preserve_the_error() {
+        for code in [
+            "approval_expired",
+            "approval_already_decided",
+            "approval_preview_mismatch",
+        ] {
+            let dir = TestDir::new();
+            let hub = personal_test_hub(&dir);
+            {
+                let mut runtime = hub.runtime.lock().unwrap();
+                runtime.approvals = vec![json!({"id": "stale"}), json!({"id": "other"})];
+                assert!(receive(
+                    &mut runtime,
+                    "approval.requested",
+                    json!({"approvalId": "stale"})
+                ));
+            }
+            let error = hub
+                .decide_personal_approval_with("member", "stale", |_, token| {
+                    assert_eq!(token, "fixture-token");
+                    Err(Failure::new(code, "stale"))
+                })
+                .unwrap_err();
+            assert_eq!(error.code, code);
+            assert_eq!(
+                hub.list_personal_approvals("member").unwrap(),
+                json!({"approvals": [{"id": "other"}]})
+            );
+            assert!(hub.bootstrap().notice.is_none());
+        }
+    }
+
+    #[test]
+    fn opening_approvals_refreshes_the_member_cache_and_supports_older_hubs() {
+        let dir = TestDir::new();
+        let hub = personal_test_hub(&dir);
+        {
+            let mut runtime = hub.runtime.lock().unwrap();
+            runtime.approvals.push(json!({"id": "expired"}));
+            assert!(receive(
+                &mut runtime,
+                "approval.requested",
+                json!({"approvalId": "expired"})
+            ));
+        }
+        let error = hub
+            .refresh_personal_approvals_with("other", |_, _| {
+                panic!("stale member must not query the Hub")
+            })
+            .unwrap_err();
+        assert_eq!(error.code, "session_changed");
+
+        let fresh = hub
+            .refresh_personal_approvals_with("member", |_, token| {
+                assert_eq!(token, "fixture-token");
+                Ok(vec![json!({"id": "new"})])
+            })
+            .unwrap();
+        assert_eq!(fresh, json!({"approvals": [{"id": "new"}]}));
+        assert_eq!(hub.list_personal_approvals("member").unwrap(), fresh);
+        assert!(hub.bootstrap().notice.is_none());
+
+        let empty = hub
+            .refresh_personal_approvals_with("member", |_, _| {
+                Err(Failure::new("not_found", "legacy Hub"))
+            })
+            .unwrap();
+        assert_eq!(empty, json!({"approvals": []}));
+        assert_eq!(hub.list_personal_approvals("member").unwrap(), empty);
+    }
+
+    #[test]
+    fn watch_trigger_opens_the_watch_inbox() {
+        let mut runtime = Runtime::default();
+        assert!(receive(
+            &mut runtime,
+            "watch.triggered",
+            json!({"count": 2, "hitId": "h1"})
+        ));
+        let notice = runtime.last_notice.as_ref().unwrap();
+        assert!(notice.body.contains("2"));
+        assert!(runtime.open_notification(notice.id));
+        assert!(matches!(runtime.active_view, View::Watches));
+    }
+
+    #[test]
+    fn watch_updated_refreshes_the_member_watch_and_hit_caches() {
+        let dir = TestDir::new();
+        let hub = personal_test_hub(&dir);
+        let session = hub.session.get().unwrap();
+        let events = [Event {
+            seq: 2,
+            kind: "watch.updated".into(),
+            data: json!({"watchId": "w1"}),
+        }];
+        hub.sync_watch_events(0, &session, 1, &events, |_, token| {
+            assert_eq!(token, "fixture-token");
+            Ok((
+                json!([{"watchId": "w1", "version": 2}]),
+                json!([{"hitId": "h1"}]),
+            ))
+        })
+        .unwrap();
+        hub.sync_watch_events(0, &session, 2, &events, |_, _| {
+            panic!("old events cannot reload")
+        })
+        .unwrap();
+        assert_eq!(
+            hub.personal_watch_cache("member", false).unwrap()["watches"][0]["version"],
+            2
+        );
+        assert_eq!(
+            hub.personal_watch_cache("member", true).unwrap()["hits"][0]["hitId"],
+            "h1"
+        );
+        assert_eq!(
+            hub.personal_watch_cache("other", true).unwrap_err().code,
+            "session_changed"
+        );
+    }
+
+    #[test]
+    fn filtered_batch_advances_only_the_current_origin_and_member_cursor() {
+        let dir = TestDir::new();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let origin = "http://127.0.0.1:1";
+        store
+            .set(Session {
+                token: "token".into(),
+                member: Member {
+                    id: "member".into(),
+                    email: "member@hkust-gz.edu.cn".into(),
+                    display_name: "Member".into(),
+                },
+            })
+            .unwrap();
+        let hub = Hub::new(
+            Api::new(origin).unwrap(),
+            store,
+            Outbox::open(dir.path()).unwrap(),
+            |_| {},
+        );
+        let mut batch: EventBatch = serde_json::from_str(r#"{"events":[],"lastSeq":42}"#).unwrap();
+        let mut runtime = hub.runtime.lock().unwrap();
+        assert!(!runtime.receive_events(&mut batch.events, batch.last_seq, "member"));
+        hub.persist_notification_state(&mut runtime);
+        drop(runtime);
+        let store = SessionStore::open(dir.path()).unwrap();
+        assert_eq!(
+            store
+                .load_notification_state(origin, "member")
+                .unwrap()
+                .last_seq,
+            42
+        );
+        assert!(store.load_notification_state(origin, "other").is_none());
+        assert!(
+            store
+                .load_notification_state("http://127.0.0.1:2", "member")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn approval_notice_opens_approvals_without_changing_club_unread() {
+        let mut runtime = Runtime::default();
+        runtime
+            .approvals
+            .push(json!({"id": "a1", "canonicalPreview": {"action": "cancel"}}));
+        assert!(receive(
+            &mut runtime,
+            "approval.requested",
+            json!({"approvalId": "a1"})
+        ));
+        assert_eq!(runtime.total_unread(), 0);
+        let notice = runtime.last_notice.as_ref().unwrap();
+        assert!(notice.body.contains("取消预约"));
+        assert!(runtime.open_notification(notice.id));
+        assert!(matches!(runtime.active_view, View::Approvals));
     }
 
     #[test]

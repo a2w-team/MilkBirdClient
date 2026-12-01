@@ -32,6 +32,7 @@ impl Session {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default)]
 pub(crate) struct NotificationState {
+    // The server scan watermark includes events filtered out for this member.
     pub(crate) last_seq: u64,
     pub(crate) demand_response_unread: BTreeMap<String, u64>,
     pub(crate) unread_by_room: BTreeMap<String, u64>,
@@ -89,8 +90,20 @@ impl SessionStore {
         })
     }
 
+    pub(crate) fn personal_memory_path(&self) -> PathBuf {
+        self.path.with_file_name("personal-memory.json")
+    }
+
     pub fn get(&self) -> Option<Session> {
         self.session.lock().expect("session store").clone()
+    }
+
+    pub fn matches_member(&self, member_id: &str) -> bool {
+        self.session
+            .lock()
+            .expect("session store")
+            .as_ref()
+            .is_some_and(|session| session.member.id == member_id)
     }
 
     pub fn set(&self, session: Session) -> io::Result<()> {

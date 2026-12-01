@@ -1160,3 +1160,30 @@ button.ver-btn[aria-expanded="true"] {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+.approval-card {
+  display: grid;
+  gap: 6px;
+  overflow-wrap: anywhere;
+}
+
+.approval-card h3,
+.approval-card p {
+  margin: 0;
+}
+
+.approval-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.watch-status {
+  color: var(--muted);
+}
+
+.watch-copy {
+  justify-self: start;
+}
