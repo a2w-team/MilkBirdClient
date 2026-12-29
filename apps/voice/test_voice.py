@@ -1,0 +1,132 @@
+import datetime as dt
+import threading
+import unittest
+import wave
+from pathlib import Path
+from unittest.mock import patch
+
+from dialogue import ZONE, Draft
+from worker import Session
+
+
+class VoiceTests(unittest.TestCase):
+    def setUp(self):
+        self.events = []
+        self.session = Session(out=lambda **data: self.events.append(data))
+        self.orders = self.session.rooms.school.orders
+        self.network = patch(
+            "requests.Session.request", side_effect=AssertionError("Network access")
+        ).start()
+        self.addCleanup(patch.stopall)
+
+    def tearDown(self):
+        self.network.assert_not_called()
+        for e in self.events:
+            if e["type"] == "reply":
+                self.assertLessEqual(len(e["text"]), 20)
+
+    def event(self, kind, **args):
+        self.session.handle(dict(type=kind, turn=self.session.turn + 1, **args))
+        self.session.jobs.join()
+        return self.events[-1]
+
+    def say(self, text):
+        return self.event("text", text=text)
+
+    def prepare(self):
+        return self.say("订明天下午三点六个人的会议室，一个小时，项目周会")["card"]
+
+    def test_conversation(self):
+        self.assertIn("几点", self.say("奶鸟，帮我定个会议室")["text"])
+        self.assertIn("多久", self.say("明天下午3点，六个人")["text"])
+        card = self.say("一个小时，项目周会")["card"]
+        self.assertEqual(card["subject"], "项目周会")
+        self.assertEqual(card["time"], "15:00 – 16:00")
+        self.event("interrupt")
+        revised = self.say("等一下改成四点")["card"]
+        self.assertEqual(revised["time"], "16:00 – 17:00")
+        self.assertNotEqual(card["id"], revised["id"])
+        self.event("confirm", id=card["id"])
+        self.assertFalse(self.orders)
+        current = self.say("确认预约")["card"]
+        self.assertFalse(self.orders)
+        self.assertTrue(self.event("confirm", id=current["id"])["success"])
+        self.event("confirm", id=current["id"])
+        self.assertEqual(len(self.orders), 1)
+        self.assertEqual(self.orders[0]["subject"], "项目周会")
+        self.assertNotEqual(self.prepare()["id"], current["id"])
+
+    def test_replace_cancel(self):
+        card = self.prepare()
+        other = self.say("换衣间")["card"]
+        self.assertNotEqual(card["room"], other["room"])
+        self.say("算了不订了")
+        self.event("confirm", id=other["id"])
+        self.assertFalse(self.orders)
+
+    def test_taken_slot(self):
+        card = self.prepare()
+        self.event("confirm", id=card["id"])
+        self.assertNotEqual(card["room"], self.prepare()["room"])
+
+    def test_timeout(self):
+        card = self.prepare()
+        with patch("booking.time.monotonic", return_value=float("inf")):
+            self.assertIn("过期", self.event("confirm", id=card["id"])["text"])
+        self.assertFalse(self.orders)
+
+    def test_invalid(self):
+        draft = Draft()
+        now = dt.datetime(2026, 1, 10, 12, 0, tzinfo=ZONE)
+        self.assertIn("已过", draft.update("今天上午十点", now))
+        self.assertIn("不对", draft.update("2月30号", now))
+        self.assertIn("空房", self.say("订明天上午十点的会议室，一小时，50个人，项目周会")["text"])
+        self.assertIsNone(self.session.rooms.pending)
+
+    def test_late_result(self):
+        started, release = threading.Event(), threading.Event()
+        original = self.session.rooms.prepare
+
+        def slow(d):
+            started.set()
+            release.wait(3)
+            return original(d)
+
+        with patch.object(self.session.rooms, "prepare", side_effect=slow):
+            self.session.handle(
+                dict(turn=1, type="text", text="订明天下午三点会议室一个小时六人项目周会")
+            )
+            self.assertTrue(started.wait(2))
+            self.session.handle(dict(turn=2, type="interrupt"))
+            release.set()
+            self.session.jobs.join()
+            self.assertIsNone(self.session.rooms.pending)
+            self.assertFalse(any(e.get("card") for e in self.events))
+
+    def test_mandarin_stream(self):
+        import numpy as np
+
+        from speech import Speech
+
+        speech = Speech()
+        cards = []
+        for i in range(4):
+            with wave.open(str(Path(".build/samples") / f"{i}.wav")) as w:
+                self.assertEqual(w.getframerate(), 16000)
+                x = np.frombuffer(w.readframes(w.getnframes()), "<i2").astype("float32") / 32768
+            # Also exercise resampling from a 48 kHz microphone.
+            x = np.repeat(np.pad(x, (0, 16000)), 3)
+            events = [e for j in range(0, len(x), 1024) for e in speech.feed(48000, x[j : j + 1024])]
+            self.assertTrue(any(e["type"] == "partial" for e in events))
+            finals = [e["text"] for e in events if e["type"] == "final"]
+            self.assertEqual(len(finals), 1, finals)
+            reply = self.say(finals[0])
+            if reply.get("card"):
+                cards.append(reply["card"])
+        self.assertEqual([c["time"] for c in cards], ["15:00 – 16:00", "16:00 – 17:00"])
+        self.assertEqual(cards[-1]["subject"], "项目周会")
+        self.assertFalse(self.orders)
+
+
+if __name__ == "__main__":
+    unittest.main()
