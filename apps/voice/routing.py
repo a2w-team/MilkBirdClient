@@ -6,7 +6,11 @@ from dialogue import Draft, normalize
 
 
 def booking_intent(text):
-    return bool(re.search(r"会议室|开会的地方|开会的房|找.{0,4}间屋", text))
+    return bool(re.search(
+        r"会议室|开会的地方|开会的房|找.{0,6}(?:屋|开会|房间|场地|碰头)|"
+        r"(?:[订定]|约|预约).{0,5}(?:会议|房间|场地|开会)|(?:开会|碰头).{0,8}(?:地方|屋|房|场地)",
+        text,
+    ))
 
 
 def cancel(text):
@@ -55,7 +59,7 @@ def edit(raw, reviewing=False):
     s = normalize(raw)
     if _OTHER.fullmatch(s):
         return "换一间"
-    if title_change(raw):
+    if title_change(raw) or (not reviewing and re.match(r"^(?:会议)?(?:主题|标题|名字)(?:是|叫|为|：).+", raw)):
         return raw
     # “不是三点，是四点” is explicit. “不是三点” alone must not set three.
     if m := re.fullmatch(rf"(?:不对)?不是{_TIME}(?:是|改成)({_TIME})", s):

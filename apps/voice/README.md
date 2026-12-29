@@ -33,8 +33,8 @@
 
 1. `apps/pet` 负责 AppKit 主事件循环、透明桌宠、原有动作、拖动、菜单和短气泡。`voice-host` 是单独的构建特性，普通桌宠不加载 Python 和语音模块。
 2. `Assistant.swift` 协调麦克风和会话。`Audio.swift` 通过子进程管道发送内存中的音频，不保存麦克风录音，不开放 HTTP 端口。`Popup.swift` 负责独立的预约确认窗。
-3. `PetPanel.swift` 让字幕和文字输入框跟随奶鸟。`Transcript.swift` 显示音量和字幕，不抢焦点。`Composer.swift` 用 macOS 原生输入框处理中文输入和发送。`worker.py` 启动后在后台预加载语音识别模型，开麦仍需主动点击。`speech.py` 用 soxr 流式重采样到 16 kHz，用 Silero VAD 检测人声和停顿，再用 [X-ASR](https://github.com/Gilgamesh-J/X-ASR) 逐步识别。开口可暂停回复，完整的明确修改才会替换待确认的预约。已提交的预约不能靠打断撤销。
-4. `brain.py` 用 MLX 在本机运行 [Qwen3-1.7B-4bit](https://huggingface.co/mlx-community/Qwen3-1.7B-4bit)。模型负责闲聊、识别预约意图和提取字段。保留最近三轮短对话。语音识别器加载后预热语言模型，空闲约两分钟后释放语言模型权重。`dialogue.py` 对日期、时间和人数进行校验，并为缺失字段生成短问题。模型不能取得登录凭据或直接执行提交。
+3. `PetPanel.swift` 让字幕和文字输入框跟随奶鸟。`Transcript.swift` 显示音量和字幕，不抢焦点。`Composer.swift` 用 macOS 原生输入框处理中文输入和发送。`worker.py` 启动后在后台预加载语音识别模型，开麦仍需主动点击。`VoiceGate.swift` 在本机按约 10 毫秒的小段检测音量变化，保留约 320 毫秒开头音频。静音或稳定底噪时减少跨进程传输。`speech.py` 用 soxr 流式重采样到 16 kHz，用 Silero VAD 检测人声和停顿，再用 [X-ASR](https://github.com/Gilgamesh-J/X-ASR) 逐步识别。检测到人声才创建识别流，开口立即通知界面打断旧回复。识别中持续送入音频，由人声检测器决定句尾。完整的明确修改才会替换待确认的预约。已提交的预约不能靠打断撤销。
+4. `brain.py` 用 MLX 在本机运行 [Qwen3-1.7B-4bit](https://huggingface.co/mlx-community/Qwen3-1.7B-4bit)。模型负责闲聊、识别预约意图和提取字段。启动时准备分词器。检测到人声或需要处理文字时加载 Qwen 权重，模型任务空闲约 45 秒后释放权重。最近三轮闲聊保存在内存中，模型卸载后仍保留。闲聊时降低最近回答中部分用词的生成概率。预约单独保存日期、开始时间、人数、时长和主题，追问不会挤占闲聊历史。取消任务、完成提交、重置或退出会清空上下文。`dialogue.py` 对日期、时间和人数进行校验，并为缺失字段生成短问题。模型不能取得登录凭据或直接执行提交。
 5. `worker.py` 先保存已定稿且尚未处理的语句，打断后按顺序合并。模型和查房各自排队，旧版本的结果无法覆盖当前草稿。`routing.py` 只对明确的字段补充和修改走本地处理，确认窗出现后收紧可接受的语音指令。
 6. 日期在同一句话内连续两次转写一致，且已有预约意图时，可触发一次只读预查。查房线程串行访问预约助手的房间缓存，按登录状态隔离。语音片段本身不能创建确认或下单。`booking.py` 使用 booking-assistant 的房源扫描、`free_slots`、`reserve_room` 和 `Confirmation`。默认仅替换学校 HTTP 和本地记账。每次生成独立确认编号，超时、换房或改口后旧编号无效。确认按钮只消费当前预览一次。
 
@@ -45,7 +45,8 @@
 ```sh
 ./run.sh --build
 HF_HUB_OFFLINE=1 .build/env/bin/python -m unittest -v
+swiftc VoiceGate.swift tests/VoiceGateTests.swift -o .build/gate-tests && .build/gate-tests
 cargo test --locked --features voice-host --manifest-path ../pet/Cargo.toml
 ```
 
-状态测试注入预约意图以隔离并发与回执行为。集成测试使用真实本地模型和 48 kHz 合成音频，验证多轮补充、临时改口及非预约问答。没有用真实账号下单。语音识别、中文日期解析和小模型仍可能出错，请在弹窗中核对日期、人数、时段和标题。
+Swift 测试使用合成音频检查静音、底噪、句首缓冲、活动语句和采样率切换，不打开麦克风。状态测试注入预约意图以隔离并发与回执行为。集成测试使用真实本地模型和 48 kHz 合成音频，验证多轮补充、临时改口及非预约问答。没有用真实账号下单。语音识别、中文日期解析和小模型仍可能出错，请在弹窗中核对日期、人数、时段和标题。

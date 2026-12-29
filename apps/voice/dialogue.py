@@ -43,7 +43,7 @@ class Draft:
 
     def question(self):
         if not self.date and self.start is None:
-            return "哪天几点，几个人呀？"
+            return "哪天几点？" if self.people else "哪天几点，几个人呀？"
         if not self.date:
             return "想订哪一天？"
         if self.start is None:

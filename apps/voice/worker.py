@@ -29,6 +29,8 @@ class Session:
         self.rooms = Rooms(live)
         self.brain = brain or LocalModel()
         self.draft = None
+        self.hinted = False
+        self.search_pending = False
         self.out = out
         self.turn = 0
         self.revision = 0
@@ -51,22 +53,22 @@ class Session:
     def reply(self, text, **extra):
         self.out(type="reply", text=text[:20], turn=self.turn, **extra)
 
-    def warm(self):
-        self.jobs.put((None, None))
+    def warm(self, tokenizer_only=False):
+        self.jobs.put((None, self.brain.prepare if tokenizer_only else self.brain.load))
 
     def run(self):
         # All MLX operations stay on this thread, including loading and release.
         while True:
             try:
-                revision, raw = self.jobs.get(timeout=120)
+                revision, job = self.jobs.get(timeout=45)
             except queue.Empty:
                 self.brain.unload()
                 continue
             try:
-                if raw is None:
-                    self.brain.load()
+                if revision is None:
+                    job()
                 elif revision == self.revision:
-                    self.converse(revision, raw)
+                    self.converse(revision, job)
             except Exception as exc:
                 print("Local assistant:", type(exc).__name__, file=sys.stderr)
                 with self.lock:
@@ -152,16 +154,41 @@ class Session:
             # An invalid correction must never enable the old confirmation.
             self.reply(question, invalid=True)
             return
+        if self.draft == draft and question and question == draft.question():
+            self.hint()
+            return
         self.draft = draft
+        self.hinted = False
         if question:
             self.prefetch(draft.date)
-            self.brain.remember(raw, question)
             self.reply(question)
             return
-        self.out(type="busy", turn=self.turn)
-        self.io.submit(self.prepare, self.revision, replace(draft), raw)
+        self.search()
 
-    def prepare(self, revision, draft, raw):
+    def hint(self):
+        # An acknowledgement is not a new reservation or a meeting title.
+        # Give one concrete example, then wait for an actual change.
+        if self.hinted:
+            self.reply("", keep=True)
+            return
+        self.hinted = True
+        if not self.draft.date:
+            self.reply("先告诉我哪天，比如明天。")
+        elif self.draft.start is None:
+            self.reply("比如下午三点开始。")
+        elif not self.draft.people:
+            self.reply("比如说「六个人」。")
+        elif not self.draft.minutes:
+            self.reply("比如开半小时。")
+        else:
+            self.reply("可以说「主题是周会」。")
+
+    def search(self):
+        self.search_pending = True
+        self.out(type="busy", turn=self.turn)
+        self.io.submit(self.prepare, self.revision, replace(self.draft))
+
+    def prepare(self, revision, draft):
         if revision != self.revision:
             return
         try:
@@ -171,13 +198,15 @@ class Session:
         with self.lock:
             if revision != self.revision:
                 return
+            self.search_pending = False
             self.rooms.pending = pending
             self.reviewing = self.reviewing or pending is not None
-            self.brain.remember(raw, text)
             self.reply(text, card=pending[0] if pending else None, invalid=not pending)
 
     def reset(self):
         self.draft = None
+        self.hinted = False
+        self.search_pending = False
         self.fragments.clear()
         self.reviewing = False
         self.rooms.pending = None
@@ -214,12 +243,16 @@ class Session:
                     return
                 if self.fragments:
                     self.jobs.put((self.revision, "，".join(self.fragments)))
-                elif self.draft and not self.draft.question():
-                    self.io.submit(self.prepare, self.revision, replace(self.draft), "继续")
+                elif self.search_pending:
+                    self.search()
                 return
 
             raw = data["text"].strip()
             s = normalize(raw)
+            if (self.draft and self.draft.question() and not self.fragments and not self.reviewing
+                    and kind == "text" and s in ("嗯", "好", "好的", "好吧", "可以", "行", "知道了")):
+                self.hint()
+                return
             now = dt.datetime.now(ZONE)
             conversation = data.get("source") in ("voice", "keyboard")
             change = edit(raw, reviewing=self.reviewing) if self.draft else None
@@ -231,8 +264,7 @@ class Session:
                 self.revision += 1
                 self.rooms.pending = None
                 self.draft.subject = title
-                self.out(type="busy", turn=self.turn)
-                self.io.submit(self.prepare, self.revision, replace(self.draft), raw)
+                self.search()
                 return
             if self.reviewing and not change and kind != "refresh" and (conversation or not cancel(s)):
                 # Preserve the exact nonce and deadline. Re-send the current card
@@ -243,6 +275,7 @@ class Session:
 
             self.revision += 1
             self.rooms.pending = None
+            self.search_pending = False
             if cancel(s):
                 self.reset()
                 self.reply("好，已取消这次操作。", cancelled=True)
@@ -251,15 +284,15 @@ class Session:
                 self.reply("好，等你。")
                 return
             if kind == "refresh" and self.draft and not self.draft.question():
-                self.out(type="busy", turn=self.turn)
-                self.io.submit(self.prepare, self.revision, replace(self.draft), raw)
+                self.search()
                 return
             if change and not self.fragments:
                 self.update(change, now)
                 return
             # Commit the transcript *before* dispatch. If the next sentence
             # arrives during inference, its replacement carries the pending prefix.
-            self.fragments.append(raw)
+            if not self.fragments or self.fragments[-1] != raw:
+                self.fragments.append(raw)
             merged = "，".join(self.fragments)
             if self.draft or booking_intent(merged):
                 self.prefetch(preview_day(merged, now))
@@ -279,8 +312,9 @@ def main():
     # Prepare the decoder without opening the microphone or blocking typed turns.
     loader = ThreadPoolExecutor(max_workers=1)
     decoder = loader.submit(load_speech)
-    # Let ASR load first. A second warm request on mic open covers idle unloads.
-    decoder.add_done_callback(lambda _: session.warm())
+    # Parsing the vocabulary during speech can delay the first caption.
+    # Load only the tokenizer at startup, not the Qwen weights.
+    decoder.add_done_callback(lambda _: session.warm(tokenizer_only=True))
     epoch = None
 
     def recognize(events):
@@ -291,13 +325,15 @@ def main():
                 if session.partial(event["text"]):
                     event["prefetch"] = True
             emit(**event, epoch=epoch)
+            if event["type"] == "onset":
+                # Let the UI interrupt immediately. Load Qwen on its own thread
+                # while the user is still speaking, never just for an open mic.
+                session.warm()
 
     for line in sys.stdin:
         msg = json.loads(line)
         try:
             if msg["type"] == "start":
-                if epoch is None:
-                    session.warm()
                 decoder.result().start()
                 epoch = msg["epoch"]
                 emit(type="listening", epoch=epoch)

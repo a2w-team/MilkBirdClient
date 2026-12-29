@@ -11,6 +11,7 @@ final class Assistant {
   let live = CommandLine.arguments.contains("--live")
   let worker = LocalWorker()
   let mic = Microphone()
+  private let gate = VoiceGate()
   private lazy var transcript = Transcript()
   private lazy var composer = Composer { [weak self] text in
     self?.submitText(text) ?? false
@@ -189,6 +190,7 @@ final class Assistant {
     accessRequest += 1
     epoch += 1
     mic.stop()
+    gate.reset()
     transcript.hide()
     listening = false
     starting = false
@@ -217,6 +219,7 @@ final class Assistant {
       timeout?.invalidate()
       accessRequest += 1
       mic.stop()
+      gate.reset()
       listening = false
       finishing = true
       worker.send(["type": "finish", "epoch": epoch])
@@ -282,6 +285,7 @@ final class Assistant {
   }
 
   private func resetDecoder() {
+    gate.reset()
     epoch += 1
     partial = false
     speaking = false
@@ -316,8 +320,12 @@ final class Assistant {
   }
 
   private func frame(_ data: Data, _ rate: Int) {
-    transcript.level(data)
-    worker.send(["type": "audio", "pcm": data.base64EncodedString(), "rate": rate, "epoch": epoch])
+    let level = gate.feed(data, rate: rate, recognizing: speaking) { packet, rate in
+      worker.send([
+        "type": "audio", "pcm": packet.base64EncodedString(), "rate": rate, "epoch": epoch,
+      ])
+    }
+    transcript.level(level)
   }
   // Feed actual Mandarin speech through exactly the same pipe as microphone frames.
   private func playClip() {

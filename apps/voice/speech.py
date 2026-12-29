@@ -19,7 +19,8 @@ class Speech:
             encoder=str(model / "encoder.int8.onnx"),
             decoder=str(model / "decoder.onnx"),
             joiner=str(model / "joiner.int8.onnx"),
-            num_threads=2,
+            # A second ONNX worker spins between these short streaming calls.
+            num_threads=1,
         )
         config = sherpa_onnx.VadModelConfig()
         vad = config.silero_vad
@@ -36,7 +37,7 @@ class Speech:
         self.rate = None
         self.resampler = None
         self.buffer = np.empty(0, dtype=np.float32)
-        self.pre = deque(maxlen=round(RATE * 0.32 / self.window))
+        self.pre = deque(maxlen=round(RATE * 0.448 / self.window))
         self.stream = None
         self.last = ""
         self.duration = 0
@@ -51,6 +52,8 @@ class Speech:
     def _finish(self):
         # Flush the encoder's look-ahead immediately, without waiting for more audio.
         text = self.decode(np.zeros(RATE, dtype=np.float32)) or self.last
+        # Don't carry a loud speaker's VAD state into a quiet correction.
+        self.vad.reset()
         self.stream = None
         self.last = ""
         self.duration = 0
@@ -63,12 +66,19 @@ class Speech:
         for i in range(0, end, self.window):
             frame = data[i : i + self.window]
             # Boost quiet microphones only for detection. ASR uses the original signal.
-            speaking = self.vad.is_speech(np.clip(frame * 4, -1, 1))
+            gain = 14 if np.max(np.abs(frame)) < 0.03 else 4
+            speaking = self.vad.is_speech(np.clip(frame * gain, -1, 1))
             if self.stream is None:
                 self.pre.append(frame)
                 if not speaking:
                     continue
+                # A sudden fan/noise floor can fool the VAD after dead silence.
+                # Require some voiced energy before waking ASR. Keep unvoiced
+                # consonants in the pre-roll, and never gate an active stream.
+                if np.count_nonzero(frame[1:] * frame[:-1] < 0) > self.window * 0.38:
+                    continue
                 yield dict(type="onset")
+                self.trailing = 0
                 self.stream = self.rec.create_stream()
                 frame = np.concatenate(tuple(self.pre))
                 self.pre.clear()

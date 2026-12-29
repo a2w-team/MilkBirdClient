@@ -1,4 +1,3 @@
-import Accelerate
 import AppKit
 
 /// A click-through subtitle under the pet. Its lifecycle is independent of replies.
@@ -8,6 +7,7 @@ final class Transcript: NSObject {
   private let bars = (0..<5).map { _ in CALayer() }
   private var lastUpdate = 0.0
   private var lastSignal = 0.0
+  private var lastLevel: CGFloat = -1
   private var reset: Timer?
   private var listening = false
   private var idle = false
@@ -34,6 +34,8 @@ final class Transcript: NSObject {
   }
 
   private func meter(_ level: CGFloat) {
+    guard abs(level - lastLevel) >= 0.03 || (level == 0 && lastLevel != 0) else { return }
+    lastLevel = level
     CATransaction.begin()
     CATransaction.setDisableActions(true)
     for (i, bar) in bars.enumerated() {
@@ -54,15 +56,10 @@ final class Transcript: NSObject {
   }
 
   // Drive the indicator directly from input samples, even during model startup.
-  func level(_ data: Data) {
+  func level(_ rms: Float) {
     let now = ProcessInfo.processInfo.systemUptime
     guard listening, now - lastUpdate >= 0.065 else { return }
     lastUpdate = now
-    var rms: Float = 0
-    data.withUnsafeBytes { bytes in
-      let values = bytes.bindMemory(to: Float.self)
-      if let p = values.baseAddress { vDSP_rmsqv(p, 1, &rms, vDSP_Length(values.count)) }
-    }
     if rms > 0.0001 { lastSignal = now }
     meter(CGFloat(min(1, max(0, (log10(max(rms, 0.0001)) + 3.5) / 2.3))))
     if idle {

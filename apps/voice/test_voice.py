@@ -3,7 +3,7 @@ import threading
 import unittest
 import wave
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from brain import Decision, LocalModel, parse_answer
 from dialogue import ZONE, Draft
@@ -296,6 +296,58 @@ class VoiceTests(unittest.TestCase):
         self.assertFalse(parse_answer("房间|6|60|编造的标题", "我们六个人").subject)
         self.assertFalse(parse_answer("房间|-|-|会议", "订会议室").subject)
         self.assertLessEqual(len(parse_answer("好" * 100, "你好").reply), 20)
+
+    def test_context_keeps_three_chat_turns_and_separate_booking_fields(self):
+        brain = self.session.brain
+        for index in range(4):
+            brain.remember(f"问题{index}", f"回答{index}")
+        brain.remember("问题3", "回答3")
+        history = list(brain.history)
+        self.assertEqual(len(history), 6)
+        self.assertEqual(history[0]["content"], "问题1")
+        self.voice("帮我订个会议室，六个人")
+        self.assertNotIn("几个人", self.events[-1]["text"])
+        self.event("text", text="明天下午三点", source="keyboard")
+        self.assertEqual(self.session.draft.start, 900)
+        self.assertEqual(self.session.draft.people, 6)
+        self.assertEqual(history, brain.history)
+        self.say("取消")
+        self.assertFalse(brain.history)
+
+    def test_acknowledgements_never_repeat_questions_or_become_titles(self):
+        first = self.voice("帮我订个会议室")["text"]
+        with patch.object(self.session.brain, "decide", side_effect=AssertionError):
+            self.assertNotEqual(self.voice("好的")["text"], first)
+            self.assertTrue(self.voice("嗯")["keep"])
+            self.voice("明天下午三点六个人")
+            self.voice("一个小时")
+            self.assertIn("主题", self.voice("好的")["text"])
+            self.assertTrue(self.voice("行")["keep"])
+            self.assertFalse(self.session.draft.subject)
+            card = self.voice("主题是讨论会")["card"]
+            self.assertEqual(card["subject"], "讨论会")
+
+    def test_unrecognized_sound_does_not_repeat_completed_room_query(self):
+        self.say("订明天上午十点的会议室，一小时，50个人，项目周会")
+        self.assertFalse(self.session.rooms.pending)
+        with patch.object(self.session.rooms, "prepare") as prepare:
+            self.event("interrupt")
+            self.event("unrecognized")
+            prepare.assert_not_called()
+
+    def test_silence_does_not_start_decoder(self):
+        import numpy as np
+
+        from speech import Speech
+
+        speech = Speech()
+        speech.rec = Mock()
+        speech.rec.create_stream.side_effect = AssertionError("false speech onset")
+        noise = np.random.default_rng(11).normal(0, 0.002, 48000).astype(np.float32)
+        for samples in (np.zeros_like(noise), noise):
+            self.assertEqual(list(speech.feed(48000, samples)), [])
+        self.assertEqual(list(speech.finish()), [])
+        speech.rec.create_stream.assert_not_called()
 
     def test_live_captions_and_end_of_input(self):
         import numpy as np
