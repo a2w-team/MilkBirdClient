@@ -62,6 +62,19 @@ class VoiceTests(unittest.TestCase):
         self.assertTrue(self.event("confirm", id=card["id"])["success"])
         self.assertEqual(len(self.orders), 1)
 
+    def test_switch_to_keyboard_preserves_review_until_button_click(self):
+        card = self.voice("订明天下午三点六个人的会议室，一个小时，项目周会")["card"]
+        for text in ("确认", "取消", "算了", "路上有点堵"):
+            reply = self.event("text", source="keyboard", text=text)
+            self.assertTrue(reply["keep"])
+            self.assertEqual(reply["card"], card)
+        revised = self.event("text", source="keyboard", text="改成四点")["card"]
+        self.assertEqual(revised["time"], "16:00 – 17:00")
+        for field in ("subject", "date", "seats"):
+            self.assertEqual(revised[field], card[field])
+        self.assertFalse(self.orders)
+        self.assertTrue(self.event("text", source="ui", text="取消")["cancelled"])
+
     def test_review_edits_do_not_rerun_model(self):
         card = self.prepare()
         with patch.object(self.session.brain, "decide", side_effect=AssertionError) as model:

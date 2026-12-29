@@ -25,9 +25,16 @@ const TYPE: isize = 302;
 const SAMPLE: isize = 303;
 const PAUSE: isize = 304;
 const CANCEL: isize = 305;
+const CLICK: isize = 306;
+const PRESS: isize = 307;
 
-pub(super) fn click() -> bool {
-    command(TALK)
+pub(super) fn press() {
+    // A second press can become a hold or drag before the next mouseUp.
+    command(PRESS);
+}
+
+pub(super) fn click(count: isize) -> bool {
+    command(if count >= 2 { TYPE } else { CLICK })
 }
 
 pub(super) fn pause() {
@@ -36,7 +43,7 @@ pub(super) fn pause() {
 
 pub(super) fn command(tag: isize) -> bool {
     if let Some(callback) = EVENT.get()
-        && matches!(tag, TALK | TYPE | SAMPLE | PAUSE | CANCEL)
+        && matches!(tag, TALK | TYPE | SAMPLE | PAUSE | CANCEL | CLICK | PRESS)
     {
         callback(tag as i32);
         return true;
@@ -69,7 +76,7 @@ pub extern "C" fn milkbird_run(callback: Callback) -> i32 {
     i32::from(run(options).is_err())
 }
 
-/// The non-activating subtitle panel follows this window, even when dragged.
+/// The caption and keyboard panels follow this window, even when dragged.
 #[unsafe(no_mangle)]
 pub extern "C" fn milkbird_pet_window_number() -> isize {
     RUNTIME

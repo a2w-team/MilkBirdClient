@@ -111,7 +111,7 @@ struct BookingCard: View {
         } else if let error = review.error {
           Label(error, systemImage: "exclamationmark.circle")
         } else {
-          Label("等你点击选择，也可以说「改成四点」", systemImage: "hand.tap")
+          Label("可以说「改成四点」，或双击奶鸟打字修改", systemImage: "hand.tap")
         }
         Text(a.live ? "点击确认后提交至学校预约系统。" : "演示房源，确认后不会实际下单。")
           .foregroundStyle(muted)
@@ -152,7 +152,9 @@ final class Popup: NSObject, NSWindowDelegate {
     return false
   }
 
-  func show<Content: View>(_ content: Content, title: String, close: @escaping () -> Void) {
+  func show<Content: View>(
+    _ content: Content, title: String, focus: Bool, close: @escaping () -> Void
+  ) {
     dismiss()
     let panel = NSPanel(
       contentRect: .zero, styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered,
@@ -175,22 +177,12 @@ final class Popup: NSObject, NSWindowDelegate {
     self.window = panel
     self.onClose = close
     panel.delegate = self
-    NSApp.activate(ignoringOtherApps: true)
-    panel.makeKeyAndOrderFront(nil)
-  }
-}
-
-struct TypePrompt: View {
-  let a: Assistant
-  @State private var text = ""
-  @FocusState private var focused: Bool
-  var body: some View {
-    HStack {
-      TextField("想问奶鸟什么？", text: $text).textFieldStyle(.plain)
-        .focused($focused).onSubmit { if !text.isEmpty { a.send(text) } }
-      Button("取消") { a.popup.dismiss() }
-      Button("发送") { a.send(text) }.disabled(
-        text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-    }.padding(18).frame(width: 380).onAppear { focused = true }
+    if focus {
+      NSApp.activate(ignoringOtherApps: true)
+      panel.makeKeyAndOrderFront(nil)
+    } else {
+      // A room search may finish while the user is composing a correction.
+      panel.orderFrontRegardless()
+    }
   }
 }

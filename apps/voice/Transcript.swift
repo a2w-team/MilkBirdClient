@@ -1,11 +1,9 @@
-import AppKit
 import Accelerate
+import AppKit
 
 /// A click-through subtitle under the pet. Its lifecycle is independent of replies.
 final class Transcript: NSObject {
-  private let panel = NSPanel(
-    contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered,
-    defer: false)
+  private let panel = PetPanel(interactive: false)
   private let label = NSTextField(labelWithString: "")
   private let bars = (0..<5).map { _ in CALayer() }
   private var lastUpdate = 0.0
@@ -16,52 +14,23 @@ final class Transcript: NSObject {
 
   override init() {
     super.init()
-    panel.isOpaque = false
-    panel.backgroundColor = .clear
-    panel.hasShadow = true
-    panel.ignoresMouseEvents = true
-    panel.hidesOnDeactivate = false
-    panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
-    panel.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
-    let body = NSView(frame: .zero)
-    body.wantsLayer = true
-    body.layer?.backgroundColor = NSColor(srgbRed: 0.10, green: 0.11, blue: 0.15, alpha: 0.91).cgColor
-    body.layer?.cornerRadius = 15
     for bar in bars {
       bar.cornerRadius = 1.1
-      bar.backgroundColor = NSColor(srgbRed: 0.4, green: 0.94, blue: 0.76, alpha: 1).cgColor
-      body.layer?.addSublayer(bar)
+      bar.backgroundColor = PetPanel.mint.cgColor
+      panel.contentView?.layer?.addSublayer(bar)
     }
     label.font = .systemFont(ofSize: 13, weight: .medium)
     label.maximumNumberOfLines = 1
     label.lineBreakMode = .byTruncatingHead
     label.textColor = .white
-    body.addSubview(label)
-    panel.contentView = body
-  }
-
-  @objc private func position() {
-    guard let pet = panel.parent, let screen = pet.screen?.visibleFrame else { return }
-    let width = min(292, max(98, ceil(label.intrinsicContentSize.width) + 50))
-    let frame = pet.frame
-    let x = min(max(frame.midX - width / 2, screen.minX + 6), screen.maxX - width - 6)
-    // Near the menu bar the reply flips below the pet. Reserve room for it.
-    let offset: CGFloat = frame.maxY + 44 > screen.maxY ? 55 : 0
-    let y = max(screen.minY + 3, frame.minY - 30 - offset)
-    panel.setFrame(NSRect(x: x.rounded(), y: y.rounded(), width: width, height: 30), display: true)
-    label.frame = NSRect(x: 34, y: 6, width: width - 46, height: 18)
+    panel.contentView?.addSubview(label)
   }
 
   private func show(_ text: String) {
-    if panel.parent == nil {
-      guard let pet = NSApp.window(withWindowNumber: milkbird_pet_window_number()) else { return }
-      pet.addChildWindow(panel, ordered: .above)
-      NotificationCenter.default.addObserver(
-        self, selector: #selector(position), name: NSWindow.didMoveNotification, object: pet)
-    }
     label.stringValue = text
-    position()
-    if !panel.isVisible { panel.orderFrontRegardless() }
+    let width = min(292, max(98, ceil(label.intrinsicContentSize.width) + 50))
+    label.frame = NSRect(x: 34, y: 6, width: width - 46, height: 18)
+    panel.show(width: width, height: 30)
   }
 
   private func meter(_ level: CGFloat) {
@@ -123,10 +92,6 @@ final class Transcript: NSObject {
   func hide() {
     listening = false
     reset?.invalidate()
-    if let pet = panel.parent {
-      NotificationCenter.default.removeObserver(self, name: NSWindow.didMoveNotification, object: pet)
-      pet.removeChildWindow(panel)
-    }
-    panel.orderOut(nil)
+    panel.hide()
   }
 }

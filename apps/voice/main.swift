@@ -16,6 +16,10 @@ final class App: NSObject, NSApplicationDelegate {
         return nil
       }
       guard event.keyCode == 53 else { return event }
+      if event.isARepeat { return nil }
+      if let editor = NSApp.keyWindow?.firstResponder as? NSTextView, editor.hasMarkedText() {
+        return event
+      }
       assistant.escape()
       return nil
     }
@@ -34,12 +38,15 @@ final class App: NSObject, NSApplicationDelegate {
 private func receivePetEvent(_ code: Int32) {
   // Never reenter the Rust runtime during a menu or mouse callback.
   DispatchQueue.main.async {
+    assistant.cancelPendingClick()
     switch code {
     case 301: assistant.call()
     case 302: assistant.typeInstead()
     case 303: assistant.demo()
     case 304: assistant.suspend()
     case 305: assistant.send("取消")
+    case 306: assistant.petClick()
+    case 307: break  // Mouse down already cancelled the pending single click above.
     default: break
     }
   }

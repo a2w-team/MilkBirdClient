@@ -221,9 +221,9 @@ class Session:
             raw = data["text"].strip()
             s = normalize(raw)
             now = dt.datetime.now(ZONE)
-            voice = data.get("source") == "voice"
+            conversation = data.get("source") in ("voice", "keyboard")
             change = edit(raw, reviewing=self.reviewing) if self.draft else None
-            title = raw if kind == "title" and not voice else title_change(change or "")
+            title = raw if kind == "title" and not conversation else title_change(change or "")
             if self.reviewing and title is not None:
                 if not 1 <= len(title) <= 40:
                     self.reply("标题需为一到四十个字。", keep=True)
@@ -234,7 +234,7 @@ class Session:
                 self.out(type="busy", turn=self.turn)
                 self.io.submit(self.prepare, self.revision, replace(self.draft), raw)
                 return
-            if self.reviewing and not change and kind != "refresh" and (voice or not cancel(s)):
+            if self.reviewing and not change and kind != "refresh" and (conversation or not cancel(s)):
                 # Preserve the exact nonce and deadline. Re-send the current card
                 # in case a user utterance crossed an in-flight worker response.
                 pending = self.rooms.pending

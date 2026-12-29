@@ -726,6 +726,8 @@ define_class!(
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, _event: &NSEvent) {
+            #[cfg(feature = "voice-host")]
+            voice_host::press();
             let screen_pt = NSEvent::mouseLocation();
             let mut rt = self.ivars().runtime.borrow_mut();
             rt.mouse_down_screen = Some(screen_pt);
@@ -788,7 +790,7 @@ define_class!(
                     let local_x = pt.x as f32;
                     let local_y = (PET_WINDOW_SIZE - pt.y) as f32;
                     #[cfg(feature = "voice-host")]
-                    let handled = voice_host::click();
+                    let handled = voice_host::click(event.clickCount());
                     #[cfg(not(feature = "voice-host"))]
                     let handled = false;
                     if !handled {
@@ -850,6 +852,8 @@ define_class!(
 
         #[unsafe(method(rightMouseDown:))]
         fn right_mouse_down(&self, event: &NSEvent) {
+            #[cfg(feature = "voice-host")]
+            voice_host::press();
             let mtm = MainThreadMarker::from(self);
             let menu = {
                 let rt = self.ivars().runtime.borrow();

@@ -12,7 +12,11 @@ final class Assistant {
   let worker = LocalWorker()
   let mic = Microphone()
   private lazy var transcript = Transcript()
-  let popup = Popup()
+  private lazy var composer = Composer { [weak self] text in
+    self?.submitText(text) ?? false
+  }
+  private let popup = Popup()
+  private var pendingClick: Timer?
   private var review: Review?
   private var ready = false
   private var listening = false
@@ -51,9 +55,11 @@ final class Assistant {
       review.updating = false
       return
     }
+    if composer.isVisible && !composer.hasDraft { composer.hide() }
     let state = Review(card)
     review = state
-    popup.show(BookingCard(a: self, review: state), title: "预约确认") { [weak self] in
+    popup.show(BookingCard(a: self, review: state), title: "预约确认", focus: !composer.isVisible) {
+      [weak self] in
       self?.send("取消")
     }
   }
@@ -73,6 +79,11 @@ final class Assistant {
   }
 
   func escape() {
+    cancelPendingClick()
+    if composer.isVisible {
+      composer.hide()
+      return
+    }
     if let review, review.editing {
       review.editing = false
       return
@@ -88,18 +99,54 @@ final class Assistant {
     bubble("已暂停，可以继续或改口。")
   }
 
-  func typeInstead() {
-    guard !submitting else { return }
-    guard review == nil else { bubble("请先在弹窗里选择。"); return }
-    disconnect()
-    interrupt()
-    popup.show(TypePrompt(a: self), title: "打字给奶鸟", close: {})
+  func cancelPendingClick() {
+    pendingClick?.invalidate()
+    pendingClick = nil
   }
 
-  func send(_ input: String, fromAudio: Bool = false, action: String = "text") {
+  func petClick() {
+    // Stop immediately. Only opening the mic needs to wait for a possible double click.
+    if listening || starting || playing {
+      call()
+      return
+    }
+    pendingClick = Timer.scheduledTimer(
+      withTimeInterval: NSEvent.doubleClickInterval, repeats: false
+    ) { [weak self] _ in self?.call() }
+  }
+
+  func typeInstead() {
+    guard !submitting else { return }
+    if listening || starting || playing { call() }
+    transcript.hide()
+    composer.show()
+  }
+
+  private func submitText(_ input: String) -> Bool {
+    let value = input.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !value.isEmpty, !submitting else { return false }
+    guard ready, !finishing else {
+      bubble("稍等一下，再按回车。")
+      return false
+    }
+    guard value.count <= 180 else {
+      bubble("请缩短到180字以内。")
+      return false
+    }
+    guard review?.editing != true else {
+      bubble("请先完成标题修改。")
+      return false
+    }
+    send(value, source: .keyboard)
+    return true
+  }
+
+  enum Source: String { case ui, voice, keyboard }
+
+  func send(_ input: String, source: Source = .ui, action: String = "text") {
     let value = input.trimmingCharacters(in: .whitespacesAndNewlines)
     guard ready, !submitting, !value.isEmpty else { return }
-    if !fromAudio {
+    if source != .voice {
       if playing { disconnect() }
       if listening { resetDecoder() }
     }
@@ -107,25 +154,26 @@ final class Assistant {
     partial = false
     speaking = false
     if let review {
-      if fromAudio && review.editing {
+      if source == .voice && review.editing {
         review.hearing = false
         return
       }
       review.hearing = true
-      if !fromAudio && action == "text" && value == "取消" { clearCard() }
+      if source == .ui && action == "text" && value == "取消" { clearCard() }
     } else {
       popup.dismiss()
       bubble("")
     }
     worker.send([
       "type": action, "turn": turn,
-      "source": fromAudio ? "voice" : "ui", "text": String(value.prefix(180)),
+      "source": source.rawValue, "text": String(value.prefix(180)),
     ])
   }
 
   func confirm(_ id: String) {
     guard !submitting, let review, review.card.id == id, review.canConfirm,
-      !partial, !speaking, !playing, !finishing else { return }
+      !partial, !speaking, !playing, !finishing
+    else { return }
     disconnect()
     turn += 1
     clearCard()
@@ -135,6 +183,8 @@ final class Assistant {
   }
 
   func disconnect() {
+    cancelPendingClick()
+    if composer.isVisible { composer.hide() }
     timeout?.invalidate()
     accessRequest += 1
     epoch += 1
@@ -187,6 +237,7 @@ final class Assistant {
     }
     accessRequest += 1
     let request = accessRequest
+    if composer.isVisible { composer.hide() }
     starting = true
     transcript.begin("正在开麦…")
     AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
@@ -197,7 +248,7 @@ final class Assistant {
           self.startMicrophone(request)
         } else {
           self.transcript.hide()
-          self.bubble("请允许麦克风，或右键打字。")
+          self.bubble("请允许麦克风，或双击打字。")
         }
       }
     }
@@ -226,7 +277,7 @@ final class Assistant {
       }
     } catch {
       disconnect()
-      bubble("麦克风不可用，右键可打字。")
+      bubble("麦克风不可用，双击可打字。")
     }
   }
 
@@ -244,7 +295,10 @@ final class Assistant {
       return
     }
     guard !submitting, ready else { return }
-    guard review == nil else { bubble("请先在弹窗里选择。"); return }
+    guard review == nil else {
+      bubble("请先在弹窗里选择。")
+      return
+    }
     if playing {
       escape()
       return
@@ -303,7 +357,7 @@ final class Assistant {
     switch msg["type"] as? String {
     case "ready":
       ready = true
-      if !live && CommandLine.arguments.contains("--demo") { demo() } else { bubble("点我说话，再点结束。") }
+      if !live && CommandLine.arguments.contains("--demo") { demo() } else { bubble("单击说话，双击打字。") }
     case "exit", "error":
       waiting = false
       disconnect()
@@ -320,7 +374,7 @@ final class Assistant {
       transcript.end()
     case "onset":
       guard listening || playing || finishing else { return }
-      transcript.update("正在识别…")
+      if !composer.isVisible { transcript.update("正在识别…") }
       speaking = true
       review?.hearing = true
       if listening && !partial { interrupt() }
@@ -328,7 +382,7 @@ final class Assistant {
       partial = false
       speaking = false
       review?.hearing = playing
-      transcript.update("没听清，请再说一次", final: true)
+      if !composer.isVisible { transcript.update("没听清，请再说一次", final: true) }
       if listening && review == nil {
         worker.send(["type": "unrecognized", "turn": turn])
       }
@@ -340,14 +394,14 @@ final class Assistant {
         speaking = true
         review?.hearing = true
         partial = true
-        transcript.update(value)
+        if !composer.isVisible { transcript.update(value) }
         if msg["prefetch"] as? Bool == true && review == nil {
           bubble("我先查一下那天的空房。")
         }
       } else {
-        transcript.update(value, final: true)
+        if !composer.isVisible { transcript.update(value, final: true) }
         if playing { epoch += 1 }
-        send(value, fromAudio: true)
+        send(value, source: .voice)
       }
     case "busy":
       waiting = false
