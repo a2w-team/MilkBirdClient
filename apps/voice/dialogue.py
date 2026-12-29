@@ -58,7 +58,7 @@ class Draft:
             return "会议主题是什么？"
         return ""
 
-    def update(self, raw, now):
+    def update(self, raw, now, decision=None):
         s = normalize(raw)
         old = replace(self)
         for offset, day in enumerate(("今天", "明天", "后天")):
@@ -127,11 +127,8 @@ class Draft:
         )
         if title:
             self.subject = title[1].strip()
-        elif m := re.search(
-            r"项目周会|项目例会|小组讨论|项目讨论|组会|周会|例会|碰头会|读书会|面试|答辩|项目汇报|部门会议",
-            s,
-        ):
-            self.subject = m[0]
+        elif decision and decision.subject:
+            self.subject = decision.subject
         elif (
             old.question() == "会议主题是什么？"
             and old == self
@@ -139,10 +136,11 @@ class Draft:
             and s not in ("确认", "好的", "可以", "好", "提交", "继续")
         ):
             self.subject = raw.strip("，。 ")
-        elif not self.subject and self.minutes:
-            tail = re.split(r"(?:个半小时|小时半?|分钟|钟头)[，,。 ]*", raw)[-1].strip("，。 ")
-            if tail and tail != raw and not re.search(r"人|点|明天|可以|就行|会议室|吧|位|时间", tail):
-                self.subject = tail
+        if decision:
+            if self.people is None and re.search("人|位|名|仨|俩|我们|咱们", raw):
+                self.people = decision.people
+            if self.minutes is None and re.search("小时|分钟|钟头|刻钟", raw):
+                self.minutes = decision.minutes
         if old != self:
             self.index = 0
         if re.search("换(一|1|衣)?(个|间|房)|下1间|其他房", s):

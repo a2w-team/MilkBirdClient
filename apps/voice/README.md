@@ -1,41 +1,45 @@
-# 小奶鸟 · macOS 语音预约演示
+# 小奶鸟语音助手 · macOS
 
-在 MilkBirdClient 的根目录运行 `./apps/voice/run.sh`。首次运行需要联网下载依赖和约 134 MB 的中英文识别模型。应用在本机识别语音、解析预约信息并使用系统中文语音朗读。没有接入通用聊天模型。桌宠帧来自 `apps/pet` 的 Rust 渲染器。此演示是独立原生浮窗，不依赖托盘进程。
+桌面上常驻的是原来的 Rust 奶鸟。没有常驻聊天面板，没有语音播放。点击小鸟开始听，再次点击结束。回复显示在小鸟上方的原生毛玻璃气泡里，最多 20 个字，约 3 秒后消失。右键菜单可打字、体验预约或取消当前任务。示例模式和麦克风输入都经过本地语音识别和真实 Qwen 模型。
 
-## 环境和启动
+## 启动
 
-- 在 Apple Silicon、macOS 15、Swift 6.2 和 Python 3.11 上验证。需安装 Xcode 命令行工具、Rust 1.90+、Python 3.11+ 和系统中文语音 Tingting。
-- 默认在 MilkBirdClient 的同级目录查找 `booking-assistant`。其他位置用 `BOOKING_ROOT=/path/to/booking-assistant ./apps/voice/run.sh`。
-- 默认使用**模拟房源**。语音示例和麦克风输入不会提交真实预约。直接运行 `./apps/voice/run.sh --demo` 可启动后自动播放示例。已有实例时先点 × 退出。
-- 再次启动可以用 `open apps/voice/.build/MilkBirdVoice.app`。构建产物依赖当前工作区里的 Python 环境、模型和源码，不能单独拷贝应用包运行。
+在 MilkBirdClient 根目录运行：
+
+```sh
+./apps/voice/run.sh
+```
+
+- 在 Apple Silicon Mac 上使用。开发环境为 macOS 15、Xcode 命令行工具、Rust 1.90+ 和 Python 3.11。默认在 MilkBirdClient 同级目录查找 booking-assistant（联调版本 de2dedd）。其他路径可通过 `BOOKING_ROOT=/path/to/booking-assistant ./apps/voice/run.sh` 指定。
+- 首次运行下载约 134 MB 的 X-ASR 模型包、约 968 MB 的 Qwen3 4 位权重、分词器和依赖。演示用的 4 条中文输入由系统 Tingting 语音在构建时直接写入文件，不会播放。语音与文本推理离线运行，无需 API Key。
+- 再次打开可用 `open apps/voice/.build/MilkBirdVoice.app`。这是依赖当前工作区的开发包，不能单独分发。退出时右键选择「退出桌宠」。
+- 第一次点击奶鸟会请求麦克风权限。看到「我在听」后直接说话。聆听状态有额头上方的波纹提示，连续 45 秒没有识别到语音会关麦。锁屏、系统休眠和隐身时也会结束聆听。若未授权，可右键「打字给奶鸟…」。
+- 不开麦体验时，右键选择「体验语音预约」，或退出后运行 `./apps/voice/run.sh --demo`。示例音频只作为识别输入，气泡会短暂展示听到的文字。
 
 ## 试一遍
 
-点「语音示例」，四段系统合成中文音频会送入与麦克风相同的识别管道，界面显示识别文字。第四句会打断奶鸟的回复并更新待确认预约。示例不需要麦克风权限。
+说「帮我订个会议室」，再补充「明天下午三点，六个人」「一个小时，项目周会」。奶鸟会弹出独立确认窗。开口说「等一下，改到四点」，会撤销旧确认并生成新卡片。也可说「换一间」或「算了」。说「确认」不能触发提交，必须亲自点确认。点击确认后关闭麦克风，按预约助手的实际回执显示结果。
 
-点「通话」或小鸟并允许麦克风，等「麦克风已开启」后开始说话。也可以直接打字，回车发送。建议示例：
+默认使用**模拟房源**。会议室开放时间为北京时间 08:00–23:00，30 分钟粒度。模拟订单只存在本次运行中，不改动个人真实预约。没有真实学校登录时，不会静默切换到实约。
 
-1. 帮我订个会议室。
-2. 明天下午三点，六个人。
-3. 一个小时，项目周会。
-4. 等一下，改到四点。
-5. 换一间。
+如要联调学校系统，先自行登录 booking-assistant，再退出当前实例，运行 `./apps/voice/run.sh --live`。此时查询会访问学校接口，确认窗口标记为「校园实约」，**点击「确认预约」会真实下单**。实约模式禁用语音示例。真实校园账号尚未联调。若提交结果未知，应先查询学校系统，避免重复提交。
 
-随时开口、点击停止按钮或在窗口获得焦点时按 Esc 可以打断。说「算了」丢弃草稿。说「确认」不会下单，只有点卡片的确认按钮才调用提交。点击「结束」关闭麦克风，右上角扬声器开关可静音。嘈杂环境或外放回声可能引起误触发，可用耳机或关闭朗读。30 分钟粒度的模拟会议室开放时间为北京时间 08:00–23:00。演示预约只在当前进程有效。
+## 架构与边界
 
-## 预约边界
+1. `apps/pet` 负责 AppKit 主事件循环、透明桌宠、原有动作、拖动、菜单和短气泡。`voice-host` 是单独的构建特性，普通桌宠不加载 Python 和语音模块。
+2. `Assistant.swift` 协调麦克风和会话。`Audio.swift` 通过子进程管道发送内存中的音频，不保存麦克风录音，不开放 HTTP 端口。`Popup.swift` 只在确认或主动打字时创建临时窗口。
+3. `speech.py` 运行 [X-ASR](https://github.com/Gilgamesh-J/X-ASR) 的 160 ms 流式模型。`worker.py` 在独立线程调度推理。语音片段触发打断，递增轮次并使之前的回复、查询与确认失效。已提交的预约不能靠打断撤销。
+4. `brain.py` 用 MLX 在本机运行 [Qwen3-1.7B-4bit](https://huggingface.co/mlx-community/Qwen3-1.7B-4bit)。模型负责闲聊、识别预约意图和提取字段。保留最近三轮短对话。模型在首次使用时加载，空闲约两分钟后释放权重。`dialogue.py` 对日期、时间和人数进行校验，并为缺失字段生成短问题。模型不能取得登录凭据或直接执行提交。
+5. `booking.py` 使用 booking-assistant 的房源扫描、`free_slots`、`reserve_room` 和 `Confirmation`。默认仅替换学校 HTTP 和本地记账。每次生成独立确认编号，超时、换房或改口后旧编号无效。确认按钮只消费当前预览一次。
 
-`booking.py` 在独立 Python 子进程导入 booking-assistant 的 `assistant.daemon`。使用指定日期的房源查询、`free_slots`、`reserve_room` 及其 `Confirmation`，由原生卡片接管确认界面。默认只替换学校 HTTP 调用和本地记账，不启动认证守护、不写真实预约库。确认单一次有效，沿用预约助手的超时；改口或取消会作废旧卡片。提交结果未知时请先查看学校系统，不自动重试。
-
-仅在已自行登录 booking-assistant 且确实需要真实预约时，退出模拟实例后用 `./apps/voice/run.sh --live`。此时会访问学校接口，**点「确认预约」会实际提交**，不提供自动示例。当前未完成真实校园账号联调，依赖上游接口和本地登录状态。
-
-## 本地验证
+## 验证
 
 在 `apps/voice` 运行：
 
 ```sh
 ./run.sh --build
-.build/env/bin/python -m unittest -v
+HF_HUB_OFFLINE=1 .build/env/bin/python -m unittest -v
+cargo test --locked --features voice-host --manifest-path ../pet/Cargo.toml
 ```
 
-识别引擎使用 [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) 和 [X-ASR](https://github.com/Gilgamesh-J/X-ASR) 的 160 ms 流式量化模型。下载地址和校验值见 run.sh。语音仅通过本机进程管道传输，不保存麦克风音频。构建时生成的四段示例音频、模型、虚拟环境和应用包均由 Git 忽略。
+状态测试注入预约意图以隔离并发与回执行为。集成测试使用真实本地模型和 48 kHz 合成音频，验证多轮补充、临时改口及非预约问答。没有用真实账号下单。语音识别、中文日期解析和小模型仍可能出错，请在弹窗中核对日期、人数、时段和标题。

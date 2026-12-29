@@ -26,6 +26,8 @@ class Speech:
         self.last = ""
         self.duration = 0
         self.silent = 0
+        self.voiced = 0
+        self.announced = False
 
     def decode(self, rate, samples):
         self.stream.accept_waveform(rate, samples)
@@ -48,6 +50,10 @@ class Speech:
             self.stream = self.rec.create_stream()
             preroll = np.zeros(max(0, int(rate * 0.20) - self.buffered), dtype=np.float32)
             samples = np.concatenate([preroll, *self.pre, samples])
+        self.voiced = self.voiced + seconds if active else 0
+        if not self.announced and self.voiced >= 0.09:
+            self.announced = True
+            yield dict(type="onset")
         self.duration += seconds
         self.silent = 0 if active else self.silent + seconds
         text = self.decode(rate, samples)

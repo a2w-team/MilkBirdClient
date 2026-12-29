@@ -1,103 +1,76 @@
 import AVFoundation
-import SwiftUI
+import AppKit
 
 struct Card: Decodable {
   let id, room, date, time, seats, subject: String
   let count: Int
 }
 
-final class Assistant: NSObject, ObservableObject, AVSpeechSynthesizerDelegate, @unchecked Sendable
-{
+final class Assistant {
   let root = Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent()
   let live = CommandLine.arguments.contains("--live")
   let worker = LocalWorker()
   let mic = Microphone()
-  let voice = AVSpeechSynthesizer()
-  @Published var bubble = "奶鸟正在醒来…"
-  @Published var last = ""
-  @Published var text = ""
-  @Published var partial = ""
-  @Published var card: Card? { didSet { resize?(card != nil) } }
-  @Published var ready = false
-  @Published var listening = false
-  @Published var starting = false
-  @Published var playing = false
-  @Published var speaking = false
-  @Published var busy = false
-  @Published var submitting = false
-  @Published var audible = true
-  @Published var happy = false
-  @Published var denied = false
-  var resize: ((Bool) -> Void)?
+  let popup = Popup()
+  private var card: Card?
+  private var ready = false
+  private var listening = false
+  private var starting = false
+  private var playing = false
+  private(set) var submitting = false
   private var turn = 0
   private var epoch = 0
   private var clip = 0
-  private var utterance: AVSpeechUtterance?
-  private var echoUntil = Date.distantPast
-  private var spoken = ""
   private var accessRequest = 0
+  private var timeout: Timer?
+  private var partial = false
+  private var waiting = false
 
   func launch() {
-    voice.delegate = self
     do {
       try worker.launch(root: root, live: live) { [weak self] in self?.receive($0) }
-    } catch { bubble = "启动失败，请重新构建。" }
+    } catch { bubble("启动失败，请重新构建。") }
   }
 
-  private func clean(_ s: String) -> String {
-    s.filter { $0.isLetter || $0.isNumber }
+  private func bubble(_ value: String, success: Bool = false) {
+    String(value.prefix(20)).withCString { milkbird_show($0, listening, success) }
   }
 
-  func hush() {
-    if speaking { echoUntil = Date().addingTimeInterval(1.1) }
-    utterance = nil
-    voice.stopSpeaking(at: .immediate)
-    speaking = false
+  private func clearCard() {
+    popup.dismiss()
+    card = nil
   }
 
-  func say(_ value: String, quiet: Bool = false) {
-    hush()
-    bubble = String(value.prefix(20))
-    guard audible, !quiet else { return }
-    spoken = clean(bubble)
-    let u = AVSpeechUtterance(string: bubble)
-    u.voice = AVSpeechSynthesisVoice(language: "zh-CN")
-    u.rate = 0.51
-    utterance = u
-    speaking = true
-    voice.speak(u)
-  }
-
-  func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish u: AVSpeechUtterance) {
-    DispatchQueue.main.async { [weak self] in
-      guard let self, self.utterance === u else { return }
-      self.speaking = false
-      self.echoUntil = Date().addingTimeInterval(1.1)
-    }
-  }
-
-  func interrupt() {
-    hush()
+  private func interrupt() {
     guard !submitting else { return }
     turn += 1
-    happy = false
-    busy = false
-    card = nil
+    clearCard()
     worker.send(["type": "interrupt", "turn": turn])
-    bubble = "我在听。"
+    bubble("")
+  }
+
+  func suspend() {
+    disconnect()
+    interrupt()
   }
 
   func escape() {
-    if !ready { return }
-    if playing || starting { disconnect() }
-    if submitting {
-      hush()
+    if card != nil {
+      send("取消")
       return
     }
+    if playing || starting { disconnect() }
+    if submitting { return }
     interrupt()
-    partial = ""
-    bubble = "已暂停，可以继续或改口。"
     if listening { resetDecoder() }
+    bubble("已暂停，可以继续或改口。")
+  }
+
+  func typeInstead() {
+    guard !submitting else { return }
+    disconnect()
+    interrupt()
+    popup.show(TypePrompt(a: self), title: "打字给奶鸟", close: {})
   }
 
   func send(_ input: String, fromAudio: Bool = false) {
@@ -107,60 +80,70 @@ final class Assistant: NSObject, ObservableObject, AVSpeechSynthesizerDelegate, 
       if playing { disconnect() }
       if listening { resetDecoder() }
     }
-    hush()
     turn += 1
-    happy = false
-    partial = ""
-    last = value
-    text = ""
-    card = nil
-    busy = true
-    worker.send(["type": "text", "turn": turn, "text": String(value.prefix(150))])
+    partial = false
+    clearCard()
+    bubble("")
+    worker.send(["type": "text", "turn": turn, "text": String(value.prefix(180))])
   }
 
   func confirm(_ id: String) {
-    guard !submitting, !busy, card?.id == id, partial.isEmpty else { return }
+    guard !submitting, card?.id == id, !partial, !playing else { return }
     disconnect()
     turn += 1
-    card = nil
+    clearCard()
     submitting = true
-    bubble = live ? "正在提交预约…" : "正在模拟提交…"
+    bubble(live ? "正在提交预约…" : "正在模拟提交…")
     worker.send(["type": "confirm", "turn": turn, "id": id])
   }
 
   func disconnect() {
+    timeout?.invalidate()
     accessRequest += 1
     epoch += 1
     mic.stop()
-    hush()
     listening = false
     starting = false
     playing = false
-    partial = ""
+    partial = false
     worker.send(["type": "stop"])
+    bubble("")
+  }
+
+  private func refreshTimeout() {
+    timeout?.invalidate()
+    timeout = Timer.scheduledTimer(withTimeInterval: 45, repeats: false) { [weak self] _ in
+      guard let self, self.listening else { return }
+      self.disconnect()
+      self.bubble("已停止聆听。")
+    }
   }
 
   func call() {
     if playing || listening || starting {
+      let demo = playing
       disconnect()
-      if card == nil && !busy { bubble = "已结束语音，随时再聊。" }
+      if demo { interrupt() }
+      bubble("已停止聆听。")
       return
     }
-    guard ready, !submitting else { return }
-    hush()
+    guard !submitting else { return }
+    guard ready else {
+      bubble("还在准备，稍后再点我。")
+      return
+    }
     accessRequest += 1
     let request = accessRequest
     starting = true
     AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
       DispatchQueue.main.async {
         guard let self, request == self.accessRequest else { return }
-        self.denied = !granted
         if granted {
-          self.bubble = "正在开启本地识别…"
+          self.bubble("正在开启本地识别…")
           self.resetDecoder()
         } else {
           self.starting = false
-          self.bubble = "请允许麦克风，或打字试试。"
+          self.bubble("请允许麦克风，或右键打字。")
         }
       }
     }
@@ -168,34 +151,34 @@ final class Assistant: NSObject, ObservableObject, AVSpeechSynthesizerDelegate, 
 
   private func resetDecoder() {
     epoch += 1
-    partial = ""
+    partial = false
     worker.send(["type": "start", "epoch": epoch])
   }
 
   func demo() {
-    guard !live, !submitting, ready else { return }
+    guard !live else {
+      bubble("实约模式不运行示例。")
+      return
+    }
+    guard !submitting, ready else { return }
     if playing {
       escape()
       return
     }
     disconnect()
     turn += 1
-    worker.send(["type": "text", "text": "重来", "turn": turn])
+    worker.send(["type": "reset", "turn": turn])
     turn += 1
-    card = nil
-    last = ""
-    happy = false
+    clearCard()
     clip = 0
     playing = true
-    bubble = "正在加载示例语音…"
+    bubble("正在加载示例语音…")
     resetDecoder()
   }
 
-  private func frame(_ data: Data, _ rate: Int, _ loud: Bool = false) {
-    if loud && speaking { hush() }
+  private func frame(_ data: Data, _ rate: Int) {
     worker.send(["type": "audio", "pcm": data.base64EncodedString(), "rate": rate, "epoch": epoch])
   }
-
   // Feed actual Mandarin speech through exactly the same pipe as microphone frames.
   private func playClip() {
     guard playing else { return }
@@ -207,7 +190,7 @@ final class Assistant: NSObject, ObservableObject, AVSpeechSynthesizerDelegate, 
       (try? file.read(into: buf)) != nil, let p = buf.floatChannelData?[0]
     else {
       disconnect()
-      bubble = "找不到示例音频。"
+      bubble("找不到示例音频。")
       return
     }
     var samples = Data(bytes: p, count: Int(buf.frameLength) * 4)
@@ -223,7 +206,7 @@ final class Assistant: NSObject, ObservableObject, AVSpeechSynthesizerDelegate, 
     DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
       guard let self, self.playing, self.epoch == stamp else { return }
       self.disconnect()
-      self.bubble = "没听清，请重新试试。"
+      self.bubble("没听清，请重新试试。")
     }
   }
 
@@ -234,14 +217,14 @@ final class Assistant: NSObject, ObservableObject, AVSpeechSynthesizerDelegate, 
     switch msg["type"] as? String {
     case "ready":
       ready = true
-      bubble = "我在！要帮你订会议室吗？"
-      if !live && CommandLine.arguments.contains("--demo") { demo() }
+      if !live && CommandLine.arguments.contains("--demo") { demo() } else { bubble("点我说话，再点结束。") }
     case "exit", "error":
+      waiting = false
       disconnect()
-      busy = false
-      bubble = submitting ? "结果未知，请先检查预约。" : (value.isEmpty ? "服务已断开，请重启。" : value)
+      clearCard()
+      bubble(submitting ? "结果未知，请先检查预约。" : (value.isEmpty ? "服务已断开，请重启。" : value))
       submitting = false
-      if value.isEmpty { ready = false; card = nil }
+      if value.isEmpty { ready = false }
     case "listening":
       if playing {
         playClip()
@@ -251,46 +234,58 @@ final class Assistant: NSObject, ObservableObject, AVSpeechSynthesizerDelegate, 
       starting = false
       do {
         let request = accessRequest
-        try mic.start { [weak self] data, rate, loud in
+        try mic.start { [weak self] data, rate in
           DispatchQueue.main.async {
             guard let self, self.listening, self.accessRequest == request else { return }
-            self.frame(data, rate, loud)
+            self.frame(data, rate)
           }
         }
         listening = true
-        bubble = card == nil ? "我在听，随时可以打断我。" : "可以改口，也可以点确认。"
+        refreshTimeout()
+        bubble("我在听，再点我就结束。")
       } catch {
         disconnect()
-        bubble = "麦克风不可用，试试打字。"
+        bubble("麦克风不可用，右键可打字。")
       }
+    case "onset":
+      // Hide old output immediately. A noise burst alone must never remove a
+      // pending confirmation; wait for the first recognized word for that.
+      if listening && !partial && card == nil { interrupt() }
     case "partial", "final":
       guard listening || playing else { return }
-      let heard = clean(value)
-      if !playing && partial.isEmpty && !spoken.isEmpty && (speaking || Date() < echoUntil)
-        && spoken.contains(heard)
-      {
-        return
-      }
+      if listening { refreshTimeout() }
       if msg["type"] as? String == "partial" {
-        if partial.isEmpty { interrupt() }
-        partial = value
+        if !partial { interrupt() }
+        partial = true
+        if playing { bubble("你：" + value) }
       } else {
         if playing { epoch += 1 }
         send(value, fromAudio: true)
       }
     case "busy":
-      busy = true
-      bubble = "我查一下空房…"
-    case "reply":
-      busy = false
-      submitting = false
-      happy = msg["success"] as? Bool == true
-      if let json = msg["card"] as? [String: Any],
-        let data = try? JSONSerialization.data(withJSONObject: json)
-      {
-        card = try? JSONDecoder().decode(Card.self, from: data)
+      waiting = false
+      bubble("我查一下空房…")
+    case "thinking":
+      let stamp = turn
+      waiting = true
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+        if let self, self.waiting, self.turn == stamp { self.bubble("我想想…") }
       }
-      say(value, quiet: msg["quiet"] as? Bool == true)
+    case "reply":
+      waiting = false
+      submitting = false
+      if let json = msg["card"] as? [String: Any],
+        let data = try? JSONSerialization.data(withJSONObject: json),
+        let preview = try? JSONDecoder().decode(Card.self, from: data)
+      {
+        card = preview
+        if !playing || clip == 3 {
+          popup.show(BookingCard(a: self, card: preview), title: "预约确认") { [weak self] in
+            self?.send("取消")
+          }
+        }
+      }
+      bubble(value, success: msg["success"] as? Bool == true)
       if playing {
         clip += 1
         if clip >= 4 {
@@ -298,8 +293,7 @@ final class Assistant: NSObject, ObservableObject, AVSpeechSynthesizerDelegate, 
           worker.send(["type": "stop"])
         } else {
           let stamp = epoch
-          DispatchQueue.main.asyncAfter(deadline: .now() + (clip == 3 ? 0.45 : 2.2)) {
-            [weak self] in
+          DispatchQueue.main.asyncAfter(deadline: .now() + (clip == 3 ? 0.6 : 2.0)) { [weak self] in
             if let self, self.playing, stamp == self.epoch { self.resetDecoder() }
           }
         }

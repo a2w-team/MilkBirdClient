@@ -5,6 +5,9 @@ edition = "2024"
 rust-version = "1.90"
 description = "Performance-first native desktop pet companion for MilkBird Club"
 
+[features]
+voice-host = []
+
 [lib]
 name = "milkbird_pet"
 path = "src/lib.rs"

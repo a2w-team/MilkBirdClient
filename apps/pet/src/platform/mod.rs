@@ -823,8 +823,10 @@ impl PetSession {
         };
 
         // While a bubble is fading in/out, ensure smooth updates even if pet itself is idle.
-        if self.bubble.is_animating() && !self.is_suspended() {
-            let bubble_interval = Duration::from_millis(33);
+        if self.bubble.is_visible() && !self.is_suspended() {
+            // Maintain wall-clock expiry even when the idle tick is longer than the
+            // simulation's 100 ms clamp. Only fades need a higher frame rate.
+            let bubble_interval = Duration::from_millis(if self.bubble.is_animating() { 33 } else { 100 });
             next_interval = Some(match next_interval {
                 Some(iv) => iv.min(bubble_interval),
                 None => bubble_interval,

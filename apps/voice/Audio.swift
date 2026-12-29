@@ -12,6 +12,8 @@ final class LocalWorker {
     process.currentDirectoryURL = root
     let config = Bundle.main.resourceURL!.appendingPathComponent("booking-path")
     var env = ProcessInfo.processInfo.environment
+    env["HF_HUB_OFFLINE"] = "1"
+    env["TOKENIZERS_PARALLELISM"] = "false"
     env["BOOKING_ROOT"] = try String(contentsOf: config, encoding: .utf8)
     process.environment = env
     process.executableURL = root.appendingPathComponent(".build/env/bin/python")
@@ -54,26 +56,16 @@ final class LocalWorker {
 
 final class Microphone {
   private var engine: AVAudioEngine?
-  func start(_ block: @escaping (Data, Int, Bool) -> Void) throws {
+  func start(_ block: @escaping (Data, Int) -> Void) throws {
     let audio = AVAudioEngine()
     let input = audio.inputNode
     guard input.inputFormat(forBus: 0).channelCount > 0 else { throw CocoaError(.fileReadUnknown) }
-    // Use the system echo canceller when available. Fall back to transcript
-    // interruption with headsets/devices without voice processing.
-    try? input.setVoiceProcessingEnabled(true)
     let format = input.outputFormat(forBus: 0)
     guard format.channelCount > 0, format.sampleRate > 0 else { throw CocoaError(.fileReadUnknown) }
-    let aec = input.isVoiceProcessingEnabled
-    var voiced = 0
     input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
       guard let p = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return }
       let n = Int(buffer.frameLength)
-      var energy: Float = 0
-      for i in 0..<n { energy += p[i] * p[i] }
-      voiced = energy > 0.0006 * Float(n) ? voiced + n : 0
-      block(
-        Data(bytes: p, count: n * 4), Int(format.sampleRate),
-        aec && voiced >= Int(format.sampleRate * 0.08))
+      block(Data(bytes: p, count: n * 4), Int(format.sampleRate))
     }
     engine = audio
     try audio.start()

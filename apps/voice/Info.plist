@@ -8,5 +8,5 @@
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleVersion</key><string>1</string>
   <key>LSUIElement</key><true/>
-  <key>NSMicrophoneUsageDescription</key><string>点通话后在本机识别中文。通话期间可以随时开口打断，结束后关闭麦克风。</string>
+  <key>NSMicrophoneUsageDescription</key><string>点击奶鸟在本机识别语音，再点一次或安静 45 秒后关闭麦克风。</string>
 </dict></plist>

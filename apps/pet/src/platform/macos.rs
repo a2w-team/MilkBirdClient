@@ -44,6 +44,9 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "voice-host")]
+mod voice_host;
+
 const DRAG_THRESHOLD_PT: f64 = 3.5;
 const POINTER_THROTTLE_MS: u128 = 75;
 
@@ -432,6 +435,11 @@ fn build_context_menu(
     let menu = NSMenu::initWithTitle(mtm.alloc(), &menu_title);
     menu.setAutoenablesItems(false);
 
+    #[cfg(feature = "voice-host")]
+    if voice_host::enabled() {
+        voice_host::add_commands(mtm, &menu, delegate);
+    }
+
     // Live tray connection / unread status header (non-clickable info row).
     let status_title = NSString::from_str(&session.tray_status_label());
     let empty_key = NSString::from_str("");
@@ -568,9 +576,17 @@ define_class!(
         #[unsafe(method(onMenuAction:))]
         fn on_menu_action(&self, sender: &NSMenuItem) {
             let mtm = MainThreadMarker::from(self);
+            #[cfg(feature = "voice-host")]
+            if voice_host::command(sender.tag()) {
+                return;
+            }
             let Some(cmd) = menu_command_from_tag(sender.tag()) else {
                 return;
             };
+            #[cfg(feature = "voice-host")]
+            if matches!(cmd, MenuCommand::ToggleSleep | MenuCommand::ToggleStealth) {
+                voice_host::pause();
+            }
             if cmd == MenuCommand::OpenMilkBirdTray {
                 activate_milkbird_tray();
             }
@@ -594,6 +610,8 @@ define_class!(
 
         #[unsafe(method(onWorkspaceWillSleep:))]
         fn on_workspace_will_sleep(&self, _note: &NSNotification) {
+            #[cfg(feature = "voice-host")]
+            voice_host::pause();
             let mut rt = self.ivars().runtime.borrow_mut();
             rt.session.set_system_sleeping(true);
             rt.stop_frame_timer();
@@ -612,6 +630,8 @@ define_class!(
 
         #[unsafe(method(onScreenLocked:))]
         fn on_screen_locked(&self, _note: &NSNotification) {
+            #[cfg(feature = "voice-host")]
+            voice_host::pause();
             let mut rt = self.ivars().runtime.borrow_mut();
             rt.session.set_screen_locked(true);
             rt.stop_frame_timer();
@@ -635,6 +655,10 @@ define_class!(
             }
             let mtm = MainThreadMarker::from(self);
             let fullscreen = detect_frontmost_fullscreen(mtm);
+            #[cfg(feature = "voice-host")]
+            if fullscreen {
+                voice_host::pause();
+            }
             let was_suspended = {
                 let mut rt = self.ivars().runtime.borrow_mut();
                 let prev = rt.session.is_suspended();
@@ -763,7 +787,13 @@ define_class!(
                     let pt = self.convertPoint_fromView(event.locationInWindow(), None);
                     let local_x = pt.x as f32;
                     let local_y = (PET_WINDOW_SIZE - pt.y) as f32;
-                    rt.session.on_click(local_x, local_y);
+                    #[cfg(feature = "voice-host")]
+                    let handled = voice_host::click();
+                    #[cfg(not(feature = "voice-host"))]
+                    let handled = false;
+                    if !handled {
+                        rt.session.on_click(local_x, local_y);
+                    }
                     rt.refresh_status_menu(mtm);
                 }
                 dragging
@@ -932,6 +962,8 @@ pub fn run(options: LaunchOptions) -> Result<(), String> {
         &screens,
         &options,
     )));
+    #[cfg(feature = "voice-host")]
+    voice_host::attach(&runtime);
     let check_fullscreen = runtime.borrow().session.config().auto_suspend_fullscreen;
     let delegate = PetAppDelegate::new(mtm, Rc::clone(&runtime), check_fullscreen);
 

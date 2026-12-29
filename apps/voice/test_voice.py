@@ -5,14 +5,22 @@ import wave
 from pathlib import Path
 from unittest.mock import patch
 
+from brain import Decision, LocalModel, parse_answer
 from dialogue import ZONE, Draft
 from worker import Session
+
+
+class RoomIntent(LocalModel):
+    """Unit tests isolate order state from inference; integration runs real weights."""
+
+    def decide(self, raw, draft, now, stale):
+        return Decision(room=True, subject="项目周会" if "项目周会" in raw else "")
 
 
 class VoiceTests(unittest.TestCase):
     def setUp(self):
         self.events = []
-        self.session = Session(out=lambda **data: self.events.append(data))
+        self.session = Session(out=lambda **data: self.events.append(data), brain=RoomIntent())
         self.orders = self.session.rooms.school.orders
         self.network = patch(
             "requests.Session.request", side_effect=AssertionError("Network access")
@@ -103,11 +111,39 @@ class VoiceTests(unittest.TestCase):
             self.assertIsNone(self.session.rooms.pending)
             self.assertFalse(any(e.get("card") for e in self.events))
 
+    def test_late_model_cannot_reopen_card(self):
+        started, release = threading.Event(), threading.Event()
+
+        def delayed(*args):
+            started.set()
+            release.wait(3)
+            return Decision(room=True, subject="项目周会")
+
+        with patch.object(self.session.brain, "decide", side_effect=delayed):
+            self.session.handle(
+                dict(turn=1, type="text", text="订明天下午三点会议室一个小时六人项目周会")
+            )
+            self.assertTrue(started.wait(2))
+            self.session.handle(dict(turn=2, type="text", text="取消"))
+            release.set()
+            self.session.jobs.join()
+            self.assertFalse(any(e.get("card") for e in self.events))
+            self.assertIsNone(self.session.draft)
+            self.assertEqual(self.events[-1]["turn"], 2)
+
+    def test_model_output_limits(self):
+        self.assertFalse(parse_answer("预约成功", "确认").room)
+        self.assertFalse(parse_answer("房间|6|60|编造的标题", "我们六个人").subject)
+        self.assertFalse(parse_answer("房间|-|-|会议", "订会议室").subject)
+        self.assertLessEqual(len(parse_answer("好" * 100, "你好").reply), 20)
+
     def test_mandarin_stream(self):
         import numpy as np
 
         from speech import Speech
 
+        # Real, offline model and streaming ASR. No mock model on this path.
+        self.session.brain = LocalModel()
         speech = Speech()
         cards = []
         for i in range(4):
@@ -125,7 +161,20 @@ class VoiceTests(unittest.TestCase):
                 cards.append(reply["card"])
         self.assertEqual([c["time"] for c in cards], ["15:00 – 16:00", "16:00 – 17:00"])
         self.assertEqual(cards[-1]["subject"], "项目周会")
+        self.assertIsNotNone(self.session.brain.model)
         self.assertFalse(self.orders)
+        self.event("confirm", id=cards[0]["id"])
+        self.assertFalse(self.orders)
+        self.assertTrue(self.event("confirm", id=cards[-1]["id"])["success"])
+        self.event("confirm", id=cards[-1]["id"])
+        self.assertEqual(len(self.orders), 1)
+        self.assertIn("1600-", self.orders[0]["timeslots"][0])
+        self.assertIsNone(self.session.draft)
+        answer = self.say("请告诉我一加一等于几")
+        self.assertNotIn("不可用", answer["text"])
+        self.assertRegex(answer["text"], "[2二两]")
+        self.assertFalse(answer.get("card"))
+        self.assertEqual(len(self.orders), 1)
 
 
 if __name__ == "__main__":
