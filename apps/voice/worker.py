@@ -3,7 +3,6 @@
 import datetime as dt
 import json
 import queue
-import re
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -12,6 +11,7 @@ from dataclasses import replace
 from booking import Rooms
 from brain import LocalModel
 from dialogue import ZONE, Draft, normalize
+from routing import booking_intent, cancel, edit, pause, preview_day, title_change
 
 output_lock = threading.Lock()
 
@@ -23,43 +23,91 @@ def emit(**message):
 
 
 class Session:
+    """Only this coordinator commits draft changes. Recognition never waits for MLX or HTTP."""
+
     def __init__(self, live=False, out=emit, brain=None):
         self.rooms = Rooms(live)
         self.brain = brain or LocalModel()
         self.draft = None
         self.out = out
         self.turn = 0
+        self.revision = 0
+        self.fragments = []
+        self.reviewing = False
         self.submitting = False
         self.lock = threading.RLock()
         self.jobs = queue.Queue()
+        # booking-assistant owns a process-wide room cache. Serialize its I/O
+        # separately from model work, including speculative reads and submit.
+        self.io = ThreadPoolExecutor(max_workers=1, thread_name_prefix="rooms")
+        self.scanning = set()
+        self.begin_speech()
         threading.Thread(target=self.run, daemon=True).start()
+
+    def wait_idle(self):
+        self.jobs.join()
+        self.io.submit(lambda: None).result(timeout=10)
 
     def reply(self, text, **extra):
         self.out(type="reply", text=text[:20], turn=self.turn, **extra)
 
+    def warm(self):
+        self.jobs.put((None, None))
+
     def run(self):
-        # All MLX calls (including loading) stay on one thread. Neither a
-        # network query nor generation holds the lock or blocks microphone input.
+        # All MLX operations stay on this thread, including loading and release.
         while True:
             try:
-                turn, kind, value = self.jobs.get(timeout=120)
+                revision, raw = self.jobs.get(timeout=120)
             except queue.Empty:
                 self.brain.unload()
                 continue
             try:
-                if kind == "warm":
+                if raw is None:
                     self.brain.load()
-                elif kind == "confirm":
-                    self.submit(value)
-                elif turn == self.turn:
-                    self.converse(turn, value)
+                elif revision == self.revision:
+                    self.converse(revision, raw)
             except Exception as exc:
                 print("Local assistant:", type(exc).__name__, file=sys.stderr)
                 with self.lock:
-                    if turn == self.turn and kind != "warm":
+                    if revision == self.revision:
                         self.reply("模型暂时不可用，请重试。")
             finally:
                 self.jobs.task_done()
+
+    def begin_speech(self):
+        self.candidate_day = None
+        self.previewed = False
+
+    def partial(self, text):
+        """Two agreeing date hypotheses can warm one day. Never create a card here."""
+        with self.lock:
+            if self.previewed or self.submitting or self.reviewing:
+                return
+            day = preview_day(text, dt.datetime.now(ZONE))
+            stable = day and self.candidate_day == day
+            self.candidate_day = day
+            if stable and (self.draft or booking_intent("".join(self.fragments) + text)):
+                self.previewed = True
+                self.prefetch(day)
+                return True
+            return False
+
+    def prefetch(self, day):
+        if not day or day in self.scanning:
+            return
+        self.scanning.add(day)
+        self.io.submit(self._scan, day)
+
+    def _scan(self, day):
+        try:
+            self.rooms.scan(day)
+        except Exception:
+            # No interaction on a guess. The definitive query retries normally.
+            pass
+        finally:
+            with self.lock:
+                self.scanning.discard(day)
 
     def submit(self, nonce):
         try:
@@ -68,57 +116,72 @@ class Session:
             text = "结果未知，请查预约，勿重订。"
         with self.lock:
             self.submitting = False
-            self.draft = None
-            self.brain.clear()
+            self.reset()
             self.reply(text, done=True, success=text.startswith(("预约成功", "演示预约成功")))
 
-    def converse(self, turn, raw):
+    def converse(self, revision, raw):
         now = dt.datetime.now(ZONE)
         with self.lock:
-            if turn != self.turn:
+            if revision != self.revision:
                 return
             draft = replace(self.draft) if self.draft else None
-            self.out(type="thinking", turn=turn)
-        decision = self.brain.decide(raw, draft, now, lambda: self.turn != turn)
+        decision = self.brain.decide(raw, draft, now, lambda: self.revision != revision)
         with self.lock:
-            if turn != self.turn or not decision:
+            if revision != self.revision or not decision:
                 return
+            parts, self.fragments = self.fragments, []
             if decision.cancel:
                 self.reset()
                 self.reply("好，草稿已取消。")
-                return
-            # Only the model can initiate a new search. Explicit corrections to
-            # an existing draft also survive an occasional malformed tool response.
-            s = normalize(raw)
-            correction = draft and re.search(
-                r"换(1|衣)?间|改成|改为|[0-9](?:点|时|人|位|个|分钟|:)|半小时|明天|今天|后天|主题|确认|继续",
-                s,
-            )
-            if not decision.room and not correction:
+            elif decision.room or ((draft or len(parts) > 1) and booking_intent(raw)):
+                self.update(raw, now, decision, parts)
+            else:
                 self.brain.remember(raw, decision.reply)
                 self.reply(decision.reply)
-                return
-            draft = draft or Draft()
-            question = draft.update(raw, now, decision)
-            self.draft = draft
-            if question:
-                self.brain.remember(raw, question)
-                self.reply(question)
-                return
-            self.out(type="busy", turn=turn)
+
+    def update(self, raw, now, decision=None, parts=None):
+        draft = replace(self.draft) if self.draft else Draft()
+        # Apply finalized fragments in order. Concatenating "三点" and
+        # "改到四点" for a time-range parser would silently change the duration.
+        for part in parts or [raw]:
+            fields = decision
+            if decision and decision.subject not in part:
+                fields = replace(decision, subject="")
+            question = draft.update(part, now, fields)
+        if question and self.reviewing:
+            # An invalid correction must never enable the old confirmation.
+            self.reply(question, invalid=True)
+            return
+        self.draft = draft
+        if question:
+            self.prefetch(draft.date)
+            self.brain.remember(raw, question)
+            self.reply(question)
+            return
+        self.out(type="busy", turn=self.turn)
+        self.io.submit(self.prepare, self.revision, replace(draft), raw)
+
+    def prepare(self, revision, draft, raw):
+        if revision != self.revision:
+            return
         try:
             text, pending = self.rooms.prepare(draft)
         except Exception:
             text, pending = "查询失败，请检查登录或网络。", None
         with self.lock:
-            if turn == self.turn:
-                self.rooms.pending = pending
-                self.brain.remember(raw, text)
-                self.reply(text, card=pending[0] if pending else None)
+            if revision != self.revision:
+                return
+            self.rooms.pending = pending
+            self.reviewing = self.reviewing or pending is not None
+            self.brain.remember(raw, text)
+            self.reply(text, card=pending[0] if pending else None, invalid=not pending)
 
     def reset(self):
         self.draft = None
+        self.fragments.clear()
+        self.reviewing = False
         self.rooms.pending = None
+        self.begin_speech()
         self.brain.clear()
 
     def handle(self, data):
@@ -130,27 +193,78 @@ class Session:
             if kind == "confirm":
                 nonce = data.get("id")
                 if not self.rooms.pending or self.rooms.pending[0]["id"] != nonce:
-                    self.reply("确认已失效，请再查一次。", done=True)
+                    self.reply("确认已失效，请再查一次。", invalid=True)
                     return
                 self.submitting = True
-                self.jobs.put((self.turn, kind, nonce))
-                return
-            self.rooms.pending = None
-            if kind == "interrupt":
+                self.io.submit(self.submit, nonce)
                 return
             if kind == "reset":
+                self.revision += 1
                 self.reset()
                 return
+            if kind == "interrupt":
+                # A new voice burst invalidates output, never the last accepted
+                # transcript. While choosing, only deliberate edits change the card.
+                if not self.reviewing:
+                    self.revision += 1
+                return
+            if kind == "unrecognized":
+                # A noise burst can preempt a reply, never eat a finalized request.
+                if self.reviewing:
+                    return
+                if self.fragments:
+                    self.jobs.put((self.revision, "，".join(self.fragments)))
+                elif self.draft and not self.draft.question():
+                    self.io.submit(self.prepare, self.revision, replace(self.draft), "继续")
+                return
+
             raw = data["text"].strip()
             s = normalize(raw)
-            if re.search("取消|算了|别[订定]|不[订定]|不用了|重新开始|重来", s):
-                self.reset()
-                self.reply("好，已取消这次操作。")
+            now = dt.datetime.now(ZONE)
+            voice = data.get("source") == "voice"
+            change = edit(raw, reviewing=self.reviewing) if self.draft else None
+            title = raw if kind == "title" and not voice else title_change(change or "")
+            if self.reviewing and title is not None:
+                if not 1 <= len(title) <= 40:
+                    self.reply("标题需为一到四十个字。", keep=True)
+                    return
+                self.revision += 1
+                self.rooms.pending = None
+                self.draft.subject = title
+                self.out(type="busy", turn=self.turn)
+                self.io.submit(self.prepare, self.revision, replace(self.draft), raw)
                 return
-            if re.fullmatch(r"(?:请)?(?:等等|等1下|停下|停|暂停|打住|先停1下)", s):
+            if self.reviewing and not change and kind != "refresh" and (voice or not cancel(s)):
+                # Preserve the exact nonce and deadline. Re-send the current card
+                # in case a user utterance crossed an in-flight worker response.
+                pending = self.rooms.pending
+                self.reply("", keep=True, card=pending[0] if pending else None)
+                return
+
+            self.revision += 1
+            self.rooms.pending = None
+            if cancel(s):
+                self.reset()
+                self.reply("好，已取消这次操作。", cancelled=True)
+                return
+            if pause(s):
                 self.reply("好，等你。")
                 return
-            self.jobs.put((self.turn, kind, raw))
+            if kind == "refresh" and self.draft and not self.draft.question():
+                self.out(type="busy", turn=self.turn)
+                self.io.submit(self.prepare, self.revision, replace(self.draft), raw)
+                return
+            if change and not self.fragments:
+                self.update(change, now)
+                return
+            # Commit the transcript *before* dispatch. If the next sentence
+            # arrives during inference, its replacement carries the pending prefix.
+            self.fragments.append(raw)
+            merged = "，".join(self.fragments)
+            if self.draft or booking_intent(merged):
+                self.prefetch(preview_day(merged, now))
+            self.out(type="thinking", turn=self.turn)
+            self.jobs.put((self.revision, merged))
 
 
 def load_speech():
@@ -165,13 +279,25 @@ def main():
     # Prepare the decoder without opening the microphone or blocking typed turns.
     loader = ThreadPoolExecutor(max_workers=1)
     decoder = loader.submit(load_speech)
+    # Let ASR load first. A second warm request on mic open covers idle unloads.
+    decoder.add_done_callback(lambda _: session.warm())
     epoch = None
+
+    def recognize(events):
+        for event in events:
+            if event["type"] == "onset":
+                session.begin_speech()
+            elif event["type"] == "partial":
+                if session.partial(event["text"]):
+                    event["prefetch"] = True
+            emit(**event, epoch=epoch)
+
     for line in sys.stdin:
         msg = json.loads(line)
         try:
             if msg["type"] == "start":
                 if epoch is None:
-                    session.jobs.put((session.turn, "warm", None))
+                    session.warm()
                 decoder.result().start()
                 epoch = msg["epoch"]
                 emit(type="listening", epoch=epoch)
@@ -183,12 +309,10 @@ def main():
                 import numpy as np
 
                 samples = np.frombuffer(base64.b64decode(msg["pcm"]), dtype="<f4")
-                for event in decoder.result().feed(msg["rate"], samples):
-                    emit(**event, epoch=epoch)
+                recognize(decoder.result().feed(msg["rate"], samples))
             elif msg["type"] == "finish":
                 if epoch == msg["epoch"]:
-                    for event in decoder.result().finish():
-                        emit(**event, epoch=epoch)
+                    recognize(decoder.result().finish())
                     epoch = None
                 emit(type="finished", epoch=msg["epoch"])
             elif msg["type"] == "stop":

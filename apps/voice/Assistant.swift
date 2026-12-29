@@ -13,7 +13,7 @@ final class Assistant {
   let mic = Microphone()
   private lazy var transcript = Transcript()
   let popup = Popup()
-  private var card: Card?
+  private var review: Review?
   private var ready = false
   private var listening = false
   private var starting = false
@@ -26,6 +26,7 @@ final class Assistant {
   private var accessRequest = 0
   private var timeout: Timer?
   private var partial = false
+  private var speaking = false
   private var waiting = false
 
   func launch() {
@@ -40,13 +41,28 @@ final class Assistant {
 
   private func clearCard() {
     popup.dismiss()
-    card = nil
+    review = nil
+  }
+
+  private func present(_ card: Card) {
+    if let review {
+      if review.card.id != card.id { review.card = card }
+      review.error = nil
+      review.updating = false
+      return
+    }
+    let state = Review(card)
+    review = state
+    popup.show(BookingCard(a: self, review: state), title: "预约确认") { [weak self] in
+      self?.send("取消")
+    }
   }
 
   private func interrupt() {
-    guard !submitting else { return }
+    guard !submitting, review == nil else { return }
     turn += 1
-    clearCard()
+    waiting = false
+    popup.dismiss()
     worker.send(["type": "interrupt", "turn": turn])
     bubble("")
   }
@@ -57,7 +73,11 @@ final class Assistant {
   }
 
   func escape() {
-    if card != nil {
+    if let review, review.editing {
+      review.editing = false
+      return
+    }
+    if review != nil {
       send("取消")
       return
     }
@@ -70,12 +90,13 @@ final class Assistant {
 
   func typeInstead() {
     guard !submitting else { return }
+    guard review == nil else { bubble("请先在弹窗里选择。"); return }
     disconnect()
     interrupt()
     popup.show(TypePrompt(a: self), title: "打字给奶鸟", close: {})
   }
 
-  func send(_ input: String, fromAudio: Bool = false) {
+  func send(_ input: String, fromAudio: Bool = false, action: String = "text") {
     let value = input.trimmingCharacters(in: .whitespacesAndNewlines)
     guard ready, !submitting, !value.isEmpty else { return }
     if !fromAudio {
@@ -84,13 +105,27 @@ final class Assistant {
     }
     turn += 1
     partial = false
-    clearCard()
-    bubble("")
-    worker.send(["type": "text", "turn": turn, "text": String(value.prefix(180))])
+    speaking = false
+    if let review {
+      if fromAudio && review.editing {
+        review.hearing = false
+        return
+      }
+      review.hearing = true
+      if !fromAudio && action == "text" && value == "取消" { clearCard() }
+    } else {
+      popup.dismiss()
+      bubble("")
+    }
+    worker.send([
+      "type": action, "turn": turn,
+      "source": fromAudio ? "voice" : "ui", "text": String(value.prefix(180)),
+    ])
   }
 
   func confirm(_ id: String) {
-    guard !submitting, card?.id == id, !partial, !playing, !finishing else { return }
+    guard !submitting, let review, review.card.id == id, review.canConfirm,
+      !partial, !speaking, !playing, !finishing else { return }
     disconnect()
     turn += 1
     clearCard()
@@ -110,6 +145,8 @@ final class Assistant {
     finishing = false
     playing = false
     partial = false
+    speaking = false
+    review?.hearing = false
     worker.send(["type": "stop"])
     bubble("")
   }
@@ -196,6 +233,7 @@ final class Assistant {
   private func resetDecoder() {
     epoch += 1
     partial = false
+    speaking = false
     if listening { transcript.begin() }
     worker.send(["type": "start", "epoch": epoch])
   }
@@ -206,6 +244,7 @@ final class Assistant {
       return
     }
     guard !submitting, ready else { return }
+    guard review == nil else { bubble("请先在弹窗里选择。"); return }
     if playing {
       escape()
       return
@@ -268,7 +307,7 @@ final class Assistant {
     case "exit", "error":
       waiting = false
       disconnect()
-      clearCard()
+      if value.isEmpty { clearCard() }
       bubble(submitting ? "结果未知，请先检查预约。" : (value.isEmpty ? "服务已断开，请重启。" : value))
       submitting = false
       if value.isEmpty { ready = false }
@@ -282,19 +321,29 @@ final class Assistant {
     case "onset":
       guard listening || playing || finishing else { return }
       transcript.update("正在识别…")
-      // Hide old output immediately. A noise burst alone must never remove a
-      // pending confirmation; wait for the first recognized word for that.
-      if listening && !partial && card == nil { interrupt() }
+      speaking = true
+      review?.hearing = true
+      if listening && !partial { interrupt() }
     case "unrecognized":
       partial = false
+      speaking = false
+      review?.hearing = playing
       transcript.update("没听清，请再说一次", final: true)
+      if listening && review == nil {
+        worker.send(["type": "unrecognized", "turn": turn])
+      }
     case "partial", "final":
       guard listening || playing || finishing else { return }
       if listening { refreshTimeout() }
       if msg["type"] as? String == "partial" {
-        if !partial { interrupt() }
+        if !speaking || (playing && !partial) { interrupt() }
+        speaking = true
+        review?.hearing = true
         partial = true
         transcript.update(value)
+        if msg["prefetch"] as? Bool == true && review == nil {
+          bubble("我先查一下那天的空房。")
+        }
       } else {
         transcript.update(value, final: true)
         if playing { epoch += 1 }
@@ -302,7 +351,7 @@ final class Assistant {
       }
     case "busy":
       waiting = false
-      bubble("我查一下空房…")
+      if let review { review.updating = true } else { bubble("我查一下空房…") }
     case "thinking":
       let stamp = turn
       waiting = true
@@ -316,14 +365,17 @@ final class Assistant {
         let data = try? JSONSerialization.data(withJSONObject: json),
         let preview = try? JSONDecoder().decode(Card.self, from: data)
       {
-        card = preview
-        if !playing || clip == 3 {
-          popup.show(BookingCard(a: self, card: preview), title: "预约确认") { [weak self] in
-            self?.send("取消")
-          }
-        }
+        present(preview)
+      } else if msg["cancelled"] as? Bool == true {
+        clearCard()
+      } else if msg["invalid"] as? Bool == true {
+        review?.updating = false
+        review?.error = value
       }
-      bubble(value, success: msg["success"] as? Bool == true)
+      review?.hearing = speaking || (playing && clip < 3)
+      if msg["keep"] as? Bool != true {
+        bubble(value, success: msg["success"] as? Bool == true)
+      }
       if playing {
         clip += 1
         if clip >= 4 {

@@ -35,7 +35,7 @@ class VoiceTests(unittest.TestCase):
 
     def event(self, kind, **args):
         self.session.handle(dict(type=kind, turn=self.session.turn + 1, **args))
-        self.session.jobs.join()
+        self.session.wait_idle()
         return self.events[-1]
 
     def say(self, text):
@@ -43,6 +43,153 @@ class VoiceTests(unittest.TestCase):
 
     def prepare(self):
         return self.say("订明天下午三点六个人的会议室，一个小时，项目周会")["card"]
+
+    def voice(self, text):
+        return self.event("text", text=text, source="voice")
+
+    def test_review_ignores_ambient_speech_and_spoken_confirmation(self):
+        card = self.prepare()
+        pending = self.session.rooms.pending
+        for phrase in ("你好奶鸟", "我们四点走吧", "三点", "改成四点吗", "不要改成四点",
+                       "别取消", "取消", "算了", "确认", "确认预约", "换一间衣服"):
+            with self.subTest(phrase=phrase):
+                self.event("interrupt")
+                result = self.voice(phrase)
+                self.assertTrue(result["keep"])
+                self.assertIs(self.session.rooms.pending, pending)
+                self.assertEqual(result["card"], card)
+                self.assertFalse(self.orders)
+        self.assertTrue(self.event("confirm", id=card["id"])["success"])
+        self.assertEqual(len(self.orders), 1)
+
+    def test_review_edits_do_not_rerun_model(self):
+        card = self.prepare()
+        with patch.object(self.session.brain, "decide", side_effect=AssertionError) as model:
+            revised = self.voice("等一下，改成四点")["card"]
+            self.assertEqual(revised["time"], "16:00 – 17:00")
+            self.assertEqual(revised["subject"], card["subject"])
+            updated = self.voice("把人数改成十个人")["card"]
+            self.assertIn("10 人", updated["seats"])
+            self.assertEqual(updated["time"], revised["time"])
+            titled = self.voice("把主题改成设计评审")["card"]
+            self.assertEqual(titled["subject"], "设计评审")
+            self.assertNotEqual(card["id"], titled["id"])
+            model.assert_not_called()
+        self.event("confirm", id=card["id"])
+        self.assertFalse(self.orders)
+        self.assertTrue(self.event("confirm", id=titled["id"])["success"])
+
+    def test_literal_title_is_not_a_voice_command(self):
+        before = self.prepare()
+        spoken = self.voice("主题改成明天下午两点的计划")["card"]
+        self.assertEqual(spoken["time"], before["time"])
+        self.assertEqual(spoken["subject"], "明天下午两点的计划")
+        new = self.event("title", text="三点方案评审", source="ui")["card"]
+        self.assertEqual(new["subject"], "三点方案评审")
+        self.assertEqual(new["time"], before["time"])
+        self.assertNotEqual(new["id"], before["id"])
+        self.assertTrue(self.event("confirm", id=new["id"])["success"])
+        self.assertEqual(self.orders[0]["subject"], "三点方案评审")
+
+    def test_failed_edit_keeps_review_and_invalidates_old_card(self):
+        card = self.prepare()
+        invalid = self.voice("改成五十个人")
+        self.assertTrue(invalid["invalid"])
+        self.assertTrue(self.session.reviewing)
+        self.assertIsNone(self.session.rooms.pending)
+        self.event("confirm", id=card["id"])
+        self.assertFalse(self.orders)
+        self.assertTrue(self.voice("取消")["keep"])
+        corrected = self.voice("改成八个人")["card"]
+        self.assertEqual(corrected["time"], card["time"])
+        self.assertTrue(self.say("取消")["cancelled"])
+        self.assertFalse(self.session.reviewing)
+        self.assertFalse(self.orders)
+
+    def test_partial_read_only_one_day_and_account_cache(self):
+        self.say("帮我订会议室")
+        with patch.object(self.session.rooms, "scan", wraps=self.session.rooms.scan) as scan, \
+             patch("booking.booking.bc.api", wraps=self.session.rooms.school.api) as api:
+            self.session.begin_speech()
+            self.session.partial("明天")
+            scan.assert_not_called()
+            self.session.partial("明天下午")
+            self.session.partial("明天下午三点")
+            self.session.partial("后天下午四点")
+            self.session.wait_idle()
+            self.assertEqual(scan.call_count, 1)
+            self.assertEqual(api.call_count, 1)
+            self.assertIn("get_room_list", api.call_args.args[0])
+            self.assertIsNone(self.session.draft.date)
+            self.assertIsNone(self.session.rooms.pending)
+            self.voice("明天下午三点，六个人")
+            self.voice("一个小时，项目周会")
+            paths = [call.args[0] for call in api.call_args_list]
+            self.assertEqual(sum(p.endswith("get_room_list") for p in paths), 1)
+            self.assertEqual(sum(p.endswith("get_book_detail") for p in paths), 1)
+            self.assertFalse(self.orders)
+
+    def test_partial_speculation_requires_intent_and_consistent_date(self):
+        with patch.object(self.session.rooms, "scan") as scan:
+            self.session.partial("明天")
+            self.session.partial("明天三点要走")
+            self.session.begin_speech()
+            self.session.partial("帮我订明天的会议室")
+            self.session.partial("帮我订后天的会议室")
+            scan.assert_not_called()
+            self.session.partial("帮我订后天的会议室六个人")
+            self.session.wait_idle()
+            scan.assert_called_once_with(dt.datetime.now(ZONE).date() + dt.timedelta(days=2))
+            self.assertIsNone(self.session.draft)
+            self.assertIsNone(self.session.rooms.pending)
+
+    def test_interrupted_inference_keeps_previous_final(self):
+        started, release = threading.Event(), threading.Event()
+        real = self.session.brain.decide
+
+        def delayed(*args):
+            if not started.is_set():
+                started.set()
+                release.wait(3)
+            return real(*args)
+
+        with patch.object(self.session.brain, "decide", side_effect=delayed):
+            self.session.handle(dict(turn=1, type="text", source="voice",
+                                     text="订明天下午三点的会议室，六人，两小时，主题项目周会"))
+            self.assertTrue(started.wait(2))
+            self.session.handle(dict(turn=2, type="interrupt"))
+            self.session.handle(dict(turn=3, type="text", source="voice", text="等一下改到四点"))
+            release.set()
+            self.session.wait_idle()
+        cards = [e["card"] for e in self.events if e.get("card")]
+        self.assertEqual(len(cards), 1)
+        self.assertEqual(cards[0]["time"], "16:00 – 18:00")
+        self.assertEqual(cards[0]["subject"], "项目周会")
+        self.assertIn("6 人", cards[0]["seats"])
+        self.assertEqual(self.session.draft.date, dt.datetime.now(ZONE).date() + dt.timedelta(days=1))
+
+    def test_interrupt_during_booking_io(self):
+        started, release = threading.Event(), threading.Event()
+        original = self.session.rooms.prepare
+
+        def slow(d):
+            started.set()
+            release.wait(3)
+            return original(d)
+
+        with patch.object(self.session.rooms, "prepare", side_effect=slow):
+            self.session.handle(dict(turn=1, type="text",
+                                     text="订明天下午三点会议室一个小时六人项目周会"))
+            self.assertTrue(started.wait(2))
+            self.session.handle(dict(turn=2, type="interrupt"))
+            self.session.handle(dict(turn=3, type="text", source="voice", text="改成四点"))
+            self.assertEqual(self.session.draft.start, 960)
+            release.set()
+            self.session.wait_idle()
+        cards = [e["card"] for e in self.events if e.get("card")]
+        self.assertEqual([c["time"] for c in cards], ["16:00 – 17:00"])
+        self.assertEqual(cards[0]["subject"], "项目周会")
+        self.assertFalse(self.orders)
 
     def test_conversation(self):
         self.assertIn("几点", self.say("奶鸟，帮我定个会议室")["text"])
@@ -107,7 +254,7 @@ class VoiceTests(unittest.TestCase):
             self.assertTrue(started.wait(2))
             self.session.handle(dict(turn=2, type="interrupt"))
             release.set()
-            self.session.jobs.join()
+            self.session.wait_idle()
             self.assertIsNone(self.session.rooms.pending)
             self.assertFalse(any(e.get("card") for e in self.events))
 
@@ -126,7 +273,7 @@ class VoiceTests(unittest.TestCase):
             self.assertTrue(started.wait(2))
             self.session.handle(dict(turn=2, type="text", text="取消"))
             release.set()
-            self.session.jobs.join()
+            self.session.wait_idle()
             self.assertFalse(any(e.get("card") for e in self.events))
             self.assertIsNone(self.session.draft)
             self.assertEqual(self.events[-1]["turn"], 2)

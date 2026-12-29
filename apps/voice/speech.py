@@ -40,6 +40,7 @@ class Speech:
         self.stream = None
         self.last = ""
         self.duration = 0
+        self.trailing = 0
 
     def decode(self, samples):
         self.stream.accept_waveform(RATE, samples)
@@ -76,7 +77,11 @@ class Speech:
             if text and text != self.last:
                 self.last = text
                 yield dict(type="partial", text=text)
-            if not speaking or self.duration >= RATE * 18:
+            # Allow a human pause in an unfinished correction, not a second
+            # request. Complete short commands still use the normal VAD endpoint.
+            self.trailing = 0 if speaking else self.trailing + self.window
+            unfinished = self.last.endswith(("改", "改到", "改成", "改为", "换成", "还有", "然后", "不对"))
+            if (not speaking and (not unfinished or self.trailing >= RATE * 0.55)) or self.duration >= RATE * 18:
                 yield self._finish()
 
     def feed(self, rate, samples):

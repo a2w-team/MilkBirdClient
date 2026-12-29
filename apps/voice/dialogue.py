@@ -106,7 +106,9 @@ class Draft:
                 return "时间不对，请再说一次。"
             values.append(60 * h + mm)
         if values:
-            if len(values) == 2 and re.search("到|至|-", s[times[0].end() : times[1].start()]):
+            if len(values) == 2 and re.fullmatch(
+                r"(?:到|至|-)(?:上午|中午|下午|晚上)?", s[times[0].end() : times[1].start()]
+            ):
                 self.minutes = values[1] - values[0]
                 self.start = values[0]
             else:
@@ -122,7 +124,7 @@ class Draft:
         elif m := re.search(r"(\d+)分钟", s):
             self.minutes = int(m[1])
         title = re.search(
-            r"(?:会议主题|会议名(?:字)?|标题|主题|就叫|叫做|叫)(?:改成|改为|是|为)?[：: ]*([^，。！？,]+)",
+            r"(?:会议主题|会议名(?:字)?|标题|主题|名字|就叫|叫做|叫)(?:改成|改为|换成|改叫|是|为)?[：: ]*([^，。！？,]+)",
             raw,
         )
         if title:

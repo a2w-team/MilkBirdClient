@@ -5,9 +5,65 @@ private let berry = Color(red: 0.81, green: 0.16, blue: 0.20)
 private let ink = Color(red: 0.22, green: 0.145, blue: 0.15)
 private let muted = Color(red: 0.46, green: 0.39, blue: 0.38)
 
+// One review owns one NSPanel. A correction updates its contents, never its
+// position, focus, or lifetime. Only the latest validated card can be used.
+final class Review: ObservableObject {
+  @Published var card: Card
+  @Published var hearing = false
+  @Published var updating = false
+  @Published var editing = false
+  @Published var error: String?
+  weak var titleField: NSTextField?
+
+  init(_ card: Card) { self.card = card }
+
+  var canConfirm: Bool { !hearing && !updating && !editing && error == nil }
+}
+
+private struct TitleField: NSViewRepresentable {
+  let review: Review
+  let save: () -> Void
+
+  final class Coordinator: NSObject {
+    let save: () -> Void
+    init(_ save: @escaping () -> Void) { self.save = save }
+    @objc func submit() { save() }
+  }
+
+  func makeCoordinator() -> Coordinator { Coordinator(save) }
+  func makeNSView(context: Context) -> NSTextField {
+    let field = NSTextField(string: review.card.subject)
+    field.placeholderString = "会议主题"
+    field.target = context.coordinator
+    field.action = #selector(Coordinator.submit)
+    field.cell?.sendsActionOnEndEditing = false
+    field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    review.titleField = field
+    DispatchQueue.main.async { [weak field] in
+      field?.window?.makeFirstResponder(field)
+      field?.selectText(nil)
+    }
+    return field
+  }
+  func updateNSView(_ field: NSTextField, context: Context) {}
+}
+
 struct BookingCard: View {
   let a: Assistant
-  let card: Card
+  @ObservedObject var review: Review
+  private var card: Card { review.card }
+  private func saveTitle() {
+    guard review.editing, let field = review.titleField else { return }
+    let value = (field.currentEditor()?.string ?? field.stringValue)
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !value.isEmpty, value.count <= 40 else {
+      field.selectText(nil)
+      return
+    }
+    review.editing = false
+    if value != card.subject { a.send(value, action: "title") }
+  }
+
   var body: some View {
     VStack(alignment: .leading, spacing: 16) {
       HStack {
@@ -36,17 +92,44 @@ struct BookingCard: View {
         }
         GridRow {
           Text("主题").foregroundStyle(muted)
-          Text(card.subject).fixedSize(horizontal: false, vertical: true)
+          HStack(spacing: 8) {
+            if review.editing {
+              TitleField(review: review, save: saveTitle).frame(height: 22)
+              Button("保存", action: saveTitle)
+            } else {
+              Text(card.subject).lineLimit(2)
+              Button("修改") { review.editing = true }.disabled(!review.canConfirm)
+            }
+          }.buttonStyle(.link).tint(berry).foregroundStyle(berry)
         }
       }.font(.system(size: 14))
-      Text(a.live ? "确认后将提交至学校预约系统。" : "演示房源，确认后不会实际下单。")
-        .foregroundStyle(muted).font(.system(size: 12))
+      VStack(alignment: .leading, spacing: 5) {
+        if review.editing {
+          Text("标题最多 40 个字，按回车保存，Esc 放弃修改。")
+        } else if review.updating {
+          Label("正在核对新的时段和房间…", systemImage: "arrow.triangle.2.circlepath")
+        } else if let error = review.error {
+          Label(error, systemImage: "exclamationmark.circle")
+        } else {
+          Label("等你点击选择，也可以说「改成四点」", systemImage: "hand.tap")
+        }
+        Text(a.live ? "点击确认后提交至学校预约系统。" : "演示房源，确认后不会实际下单。")
+          .foregroundStyle(muted)
+      }.foregroundStyle(berry).font(.system(size: 12))
       HStack(spacing: 10) {
         Button("取消") { a.send("取消") }
-        if card.count > 1 { Button("换一间") { a.send("换一间") } }
+        if card.count > 1 && review.error == nil {
+          Button("换一间") { a.send("换一间") }.disabled(!review.canConfirm)
+        }
         Spacer()
-        Button(a.live ? "确认预约" : "确认模拟预约") { a.confirm(card.id) }
-          .buttonStyle(.borderedProminent).tint(berry)
+        if review.error != nil {
+          Button("重新查询") { a.send("重新查询", action: "refresh") }
+            .disabled(review.updating || review.hearing)
+        } else {
+          Button(a.live ? "确认预约" : "确认模拟预约") { a.confirm(card.id) }
+            .buttonStyle(.borderedProminent).tint(berry)
+            .disabled(!review.canConfirm)
+        }
       }.controlSize(.large)
     }.padding(24).frame(width: 380, alignment: .leading)
       .foregroundStyle(ink).background(Color.white)
