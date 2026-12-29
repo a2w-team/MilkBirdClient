@@ -69,6 +69,18 @@ pub extern "C" fn milkbird_run(callback: Callback) -> i32 {
     i32::from(run(options).is_err())
 }
 
+/// The non-activating subtitle panel follows this window, even when dragged.
+#[unsafe(no_mangle)]
+pub extern "C" fn milkbird_pet_window_number() -> isize {
+    RUNTIME
+        .with_borrow(Weak::upgrade)
+        .and_then(|runtime| {
+            let rt = runtime.try_borrow().ok()?;
+            rt.pet_panel.as_ref().map(|panel| panel.windowNumber())
+        })
+        .unwrap_or(-1)
+}
+
 /// # Safety
 /// Called synchronously from the main thread with a non-null UTF-8 C string.
 /// The callback into Swift must defer any reentrant presentation until the next main turn.

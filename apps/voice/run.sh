@@ -2,10 +2,15 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p .build/samples .build/llm
-if ! test -f .build/env/.ready-v2; then
+if ! test -f .build/env/.ready-v3; then
   python3 -m venv .build/env
-  .build/env/bin/python -m pip install 'sherpa-onnx==2.0.4' 'numpy>=1.26,<3' 'requests>=2.32,<3' 'mlx-lm==0.32.2'
-  touch .build/env/.ready-v2
+  .build/env/bin/python -m pip install 'sherpa-onnx==2.0.4' 'numpy>=1.26,<3' 'requests>=2.32,<3' 'mlx-lm==0.32.2' 'soxr==1.2.0'
+  touch .build/env/.ready-v3
+fi
+if ! test -s .build/silero_vad.onnx; then
+  curl -fL --retry 2 https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx -o .build/silero_vad.onnx.part
+  echo '9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6  .build/silero_vad.onnx.part' | shasum -a 256 -c -
+  mv .build/silero_vad.onnx.part .build/silero_vad.onnx
 fi
 if ! test -s .build/model/tokens.txt; then
   archive=sherpa-onnx-x-asr-160ms-streaming-zipformer-transducer-zh-en-int8-2026-06-05.tar.bz2

@@ -1,15 +1,19 @@
-"""On-device streaming ASR. Keep a short preroll and flush only between utterances."""
+"""Stream microphone audio through local voice detection and Mandarin ASR."""
 
 from collections import deque
 from pathlib import Path
 
 import numpy as np
 import sherpa_onnx
+import soxr
+
+RATE = 16000
+BUILD = Path(__file__).parent / ".build"
 
 
 class Speech:
     def __init__(self):
-        model = Path(__file__).parent / ".build/model"
+        model = BUILD / "model"
         self.rec = sherpa_onnx.OnlineRecognizer.from_transducer(
             tokens=str(model / "tokens.txt"),
             encoder=str(model / "encoder.int8.onnx"),
@@ -17,51 +21,80 @@ class Speech:
             joiner=str(model / "joiner.int8.onnx"),
             num_threads=2,
         )
+        config = sherpa_onnx.VadModelConfig()
+        vad = config.silero_vad
+        vad.model = str(BUILD / "silero_vad.onnx")
+        vad.min_speech_duration = 0.064
+        vad.min_silence_duration = 0.36
+        vad.threshold = 0.38
+        self.vad = sherpa_onnx.VadModel.create(config)
+        self.window = self.vad.window_size()
         self.start()
 
     def start(self):
+        self.vad.reset()
+        self.rate = None
+        self.resampler = None
+        self.buffer = np.empty(0, dtype=np.float32)
+        self.pre = deque(maxlen=round(RATE * 0.32 / self.window))
         self.stream = None
-        self.pre = deque()
-        self.buffered = 0
         self.last = ""
         self.duration = 0
-        self.silent = 0
-        self.voiced = 0
-        self.announced = False
 
-    def decode(self, rate, samples):
-        self.stream.accept_waveform(rate, samples)
+    def decode(self, samples):
+        self.stream.accept_waveform(RATE, samples)
         while self.rec.is_ready(self.stream):
             self.rec.decode_stream(self.stream)
         return self.rec.get_result(self.stream).strip()
 
+    def _finish(self):
+        # Flush the encoder's look-ahead immediately, without waiting for more audio.
+        text = self.decode(np.zeros(RATE, dtype=np.float32)) or self.last
+        self.stream = None
+        self.last = ""
+        self.duration = 0
+        return dict(type="final", text=text) if text else dict(type="unrecognized")
+
+    def _frames(self, samples):
+        data = np.concatenate((self.buffer, samples))
+        end = len(data) - len(data) % self.window
+        self.buffer = data[end:].copy()
+        for i in range(0, end, self.window):
+            frame = data[i : i + self.window]
+            # Boost quiet microphones only for detection. ASR uses the original signal.
+            speaking = self.vad.is_speech(np.clip(frame * 4, -1, 1))
+            if self.stream is None:
+                self.pre.append(frame)
+                if not speaking:
+                    continue
+                yield dict(type="onset")
+                self.stream = self.rec.create_stream()
+                frame = np.concatenate(tuple(self.pre))
+                self.pre.clear()
+            self.duration += len(frame)
+            text = self.decode(frame)
+            if text and text != self.last:
+                self.last = text
+                yield dict(type="partial", text=text)
+            if not speaking or self.duration >= RATE * 18:
+                yield self._finish()
+
     def feed(self, rate, samples):
-        # Skip inference in silence. Don't use the recognizer's token-gap endpoint:
-        # its last syllable may still be in the encoder when that timer fires.
-        seconds = len(samples) / rate
-        active = float(np.mean(samples * samples)) > 0.000016
-        if self.stream is None:
-            if not active:
-                self.pre.append(samples)
-                self.buffered += len(samples)
-                while self.pre and self.buffered > rate * 0.20:
-                    self.buffered -= len(self.pre.popleft())
-                return
-            self.stream = self.rec.create_stream()
-            preroll = np.zeros(max(0, int(rate * 0.20) - self.buffered), dtype=np.float32)
-            samples = np.concatenate([preroll, *self.pre, samples])
-        self.voiced = self.voiced + seconds if active else 0
-        if not self.announced and self.voiced >= 0.09:
-            self.announced = True
-            yield dict(type="onset")
-        self.duration += seconds
-        self.silent = 0 if active else self.silent + seconds
-        text = self.decode(rate, samples)
-        if text and text != self.last:
-            self.last = text
-            yield dict(type="partial", text=text)
-        if self.silent >= 0.55 or self.duration >= 18:
-            text = self.decode(rate, np.zeros(int(1.1 * rate), dtype=np.float32)) or self.last
-            self.start()
-            if text:
-                yield dict(type="final", text=text)
+        if self.rate != rate:
+            self.rate = rate
+            self.resampler = (
+                soxr.ResampleStream(rate, RATE, 1, quality="HQ") if rate != RATE else None
+            )
+        if self.resampler:
+            samples = self.resampler.resample_chunk(samples)
+        yield from self._frames(samples)
+
+    def finish(self):
+        """Explicit end-of-input must not discard words just before the click."""
+        if self.resampler:
+            yield from self._frames(self.resampler.resample_chunk(np.empty(0, np.float32), last=True))
+        if self.stream is not None:
+            if self.buffer.size:
+                self.decode(self.buffer)
+            yield self._finish()
+        self.start()

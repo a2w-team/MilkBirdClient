@@ -11,11 +11,13 @@ final class Assistant {
   let live = CommandLine.arguments.contains("--live")
   let worker = LocalWorker()
   let mic = Microphone()
+  private lazy var transcript = Transcript()
   let popup = Popup()
   private var card: Card?
   private var ready = false
   private var listening = false
   private var starting = false
+  private var finishing = false
   private var playing = false
   private(set) var submitting = false
   private var turn = 0
@@ -88,7 +90,7 @@ final class Assistant {
   }
 
   func confirm(_ id: String) {
-    guard !submitting, card?.id == id, !partial, !playing else { return }
+    guard !submitting, card?.id == id, !partial, !playing, !finishing else { return }
     disconnect()
     turn += 1
     clearCard()
@@ -102,8 +104,10 @@ final class Assistant {
     accessRequest += 1
     epoch += 1
     mic.stop()
+    transcript.hide()
     listening = false
     starting = false
+    finishing = false
     playing = false
     partial = false
     worker.send(["type": "stop"])
@@ -120,7 +124,19 @@ final class Assistant {
   }
 
   func call() {
-    if playing || listening || starting {
+    if finishing { return }
+    if listening {
+      // Stop capturing now but let the decoder flush audio already in its pipe.
+      timeout?.invalidate()
+      accessRequest += 1
+      mic.stop()
+      listening = false
+      finishing = true
+      worker.send(["type": "finish", "epoch": epoch])
+      bubble("已停止聆听。")
+      return
+    }
+    if playing || starting {
       let demo = playing
       disconnect()
       if demo { interrupt() }
@@ -135,23 +151,52 @@ final class Assistant {
     accessRequest += 1
     let request = accessRequest
     starting = true
+    transcript.begin("正在开麦…")
     AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
       DispatchQueue.main.async {
         guard let self, request == self.accessRequest else { return }
+        self.starting = false
         if granted {
-          self.bubble("正在开启本地识别…")
-          self.resetDecoder()
+          self.startMicrophone(request)
         } else {
-          self.starting = false
+          self.transcript.hide()
           self.bubble("请允许麦克风，或右键打字。")
         }
       }
     }
   }
 
+  private func startMicrophone(_ request: Int) {
+    // Capture immediately. The worker reads these frames after loading the decoder.
+    resetDecoder()
+    do {
+      var received = false
+      try mic.start { [weak self] data, rate in
+        DispatchQueue.main.async {
+          guard let self, self.listening, self.accessRequest == request else { return }
+          received = true
+          self.frame(data, rate)
+        }
+      }
+      listening = true
+      refreshTimeout()
+      transcript.begin()
+      bubble("我在听，再点我就结束。")
+      DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+        guard let self, self.listening, self.accessRequest == request, !received else { return }
+        self.disconnect()
+        self.bubble("麦克风没有输入，请检查设备。")
+      }
+    } catch {
+      disconnect()
+      bubble("麦克风不可用，右键可打字。")
+    }
+  }
+
   private func resetDecoder() {
     epoch += 1
     partial = false
+    if listening { transcript.begin() }
     worker.send(["type": "start", "epoch": epoch])
   }
 
@@ -172,11 +217,13 @@ final class Assistant {
     clearCard()
     clip = 0
     playing = true
+    transcript.begin("加载示例…")
     bubble("正在加载示例语音…")
     resetDecoder()
   }
 
   private func frame(_ data: Data, _ rate: Int) {
+    transcript.level(data)
     worker.send(["type": "audio", "pcm": data.base64EncodedString(), "rate": rate, "epoch": epoch])
   }
   // Feed actual Mandarin speech through exactly the same pipe as microphone frames.
@@ -228,37 +275,28 @@ final class Assistant {
     case "listening":
       if playing {
         playClip()
-        return
       }
-      if listening { return }
-      starting = false
-      do {
-        let request = accessRequest
-        try mic.start { [weak self] data, rate in
-          DispatchQueue.main.async {
-            guard let self, self.listening, self.accessRequest == request else { return }
-            self.frame(data, rate)
-          }
-        }
-        listening = true
-        refreshTimeout()
-        bubble("我在听，再点我就结束。")
-      } catch {
-        disconnect()
-        bubble("麦克风不可用，右键可打字。")
-      }
+    case "finished":
+      finishing = false
+      transcript.end()
     case "onset":
+      guard listening || playing || finishing else { return }
+      transcript.update("正在识别…")
       // Hide old output immediately. A noise burst alone must never remove a
       // pending confirmation; wait for the first recognized word for that.
       if listening && !partial && card == nil { interrupt() }
+    case "unrecognized":
+      partial = false
+      transcript.update("没听清，请再说一次", final: true)
     case "partial", "final":
-      guard listening || playing else { return }
+      guard listening || playing || finishing else { return }
       if listening { refreshTimeout() }
       if msg["type"] as? String == "partial" {
         if !partial { interrupt() }
         partial = true
-        if playing { bubble("你：" + value) }
+        transcript.update(value)
       } else {
+        transcript.update(value, final: true)
         if playing { epoch += 1 }
         send(value, fromAudio: true)
       }
@@ -290,6 +328,7 @@ final class Assistant {
         clip += 1
         if clip >= 4 {
           playing = false
+          transcript.end()
           worker.send(["type": "stop"])
         } else {
           let stamp = epoch

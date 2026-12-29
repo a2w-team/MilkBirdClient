@@ -6,15 +6,20 @@ import queue
 import re
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 
 from booking import Rooms
 from brain import LocalModel
 from dialogue import ZONE, Draft, normalize
 
+output_lock = threading.Lock()
+
 
 def emit(**message):
-    print(json.dumps(message, ensure_ascii=False), flush=True)
+    # ASR partials and replies can race. Keep each JSON line intact.
+    with output_lock:
+        print(json.dumps(message, ensure_ascii=False), flush=True)
 
 
 class Session:
@@ -148,36 +153,54 @@ class Session:
             self.jobs.put((self.turn, kind, raw))
 
 
+def load_speech():
+    from speech import Speech
+
+    return Speech()
+
+
 def main():
     session = Session(live="--live" in sys.argv)
     emit(type="ready")
-    asr = None
+    # Prepare the decoder without opening the microphone or blocking typed turns.
+    loader = ThreadPoolExecutor(max_workers=1)
+    decoder = loader.submit(load_speech)
+    epoch = None
     for line in sys.stdin:
         msg = json.loads(line)
         try:
             if msg["type"] == "start":
-                from speech import Speech
-
-                if asr is None:
+                if epoch is None:
                     session.jobs.put((session.turn, "warm", None))
-                    asr = Speech()
-                asr.start()
-                emit(type="listening", epoch=msg["epoch"])
+                decoder.result().start()
+                epoch = msg["epoch"]
+                emit(type="listening", epoch=epoch)
             elif msg["type"] == "audio":
+                if epoch != msg["epoch"]:
+                    continue
                 import base64
 
                 import numpy as np
 
                 samples = np.frombuffer(base64.b64decode(msg["pcm"]), dtype="<f4")
-                for event in asr.feed(msg["rate"], samples):
-                    emit(**event, epoch=msg["epoch"])
+                for event in decoder.result().feed(msg["rate"], samples):
+                    emit(**event, epoch=epoch)
+            elif msg["type"] == "finish":
+                if epoch == msg["epoch"]:
+                    for event in decoder.result().finish():
+                        emit(**event, epoch=epoch)
+                    epoch = None
+                emit(type="finished", epoch=msg["epoch"])
             elif msg["type"] == "stop":
-                asr = None
+                if epoch is not None:
+                    decoder.result().start()
+                    epoch = None
             else:
                 session.handle(msg)
         except Exception as exc:
             print(type(exc).__name__, file=sys.stderr)
-            emit(type="error", text="暂时不可用，请重试。")
+            epoch = None
+            emit(type="error", text="暂时不可用，请重试。", epoch=msg.get("epoch"))
 
 
 if __name__ == "__main__":

@@ -137,6 +137,42 @@ class VoiceTests(unittest.TestCase):
         self.assertFalse(parse_answer("房间|-|-|会议", "订会议室").subject)
         self.assertLessEqual(len(parse_answer("好" * 100, "你好").reply), 20)
 
+    def test_live_captions_and_end_of_input(self):
+        import numpy as np
+
+        from speech import Speech
+
+        speech = Speech()
+        with wave.open(".build/samples/0.wav") as wav:
+            voice = np.frombuffer(wav.readframes(wav.getnframes()), "<i2").astype("float32") / 32768
+
+        def stream(audio):
+            speech.start()
+            frames = np.repeat(audio, 3)
+            return [
+                event
+                for i in range(0, len(frames), 1024)
+                for event in speech.feed(48000, frames[i : i + 1024])
+            ]
+
+        source = np.pad(voice, (8000, 16000))
+        noise = np.random.default_rng(1).normal(size=len(source)).astype("float32")
+        self.assertEqual(stream(noise * 0.006), [])
+        for sample in (source * 0.015 + noise * 0.0002, source * 0.5 + noise * 0.006):
+            events = stream(sample)
+            self.assertEqual(events[0]["type"], "onset")
+            self.assertGreaterEqual(sum(e["type"] == "partial" for e in events), 2)
+            self.assertEqual(events[-1]["type"], "final")
+            self.assertIn("会议室", events[-1]["text"])
+            self.assertEqual(list(speech.finish()), [])
+        # Closing the mic immediately after speaking still flushes the last word.
+        events = stream(voice)
+        self.assertFalse(any(e["type"] == "final" for e in events))
+        final, = speech.finish()
+        self.assertEqual(final["type"], "final")
+        self.assertIn("会议室", final["text"])
+        self.assertEqual(list(speech.finish()), [])
+
     def test_mandarin_stream(self):
         import numpy as np
 
