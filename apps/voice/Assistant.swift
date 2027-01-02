@@ -17,6 +17,7 @@ final class Assistant {
     self?.submitText(text) ?? false
   }
   private let popup = Popup()
+  private lazy var answer = AnswerPanel()
   private var pendingClick: Timer?
   private var review: Review?
   private var ready = false
@@ -41,7 +42,10 @@ final class Assistant {
   }
 
   private func bubble(_ value: String, success: Bool = false) {
-    String(value.prefix(20)).withCString { milkbird_show($0, listening, success) }
+    answer.hide()
+    let extended = value.count > 20 || value.contains("\n")
+    (extended ? "" : value).withCString { milkbird_show($0, listening, success) }
+    if extended { answer.show(value) }
   }
 
   private func clearCard() {
@@ -61,7 +65,7 @@ final class Assistant {
     review = state
     popup.show(BookingCard(a: self, review: state), title: "预约确认", focus: !composer.isVisible) {
       [weak self] in
-      self?.send("取消")
+      self?.send("取消", action: "cancel")
     }
   }
 
@@ -90,7 +94,7 @@ final class Assistant {
       return
     }
     if review != nil {
-      send("取消")
+      send("取消", action: "cancel")
       return
     }
     if playing || starting { disconnect() }
@@ -160,7 +164,7 @@ final class Assistant {
         return
       }
       review.hearing = true
-      if source == .ui && action == "text" && value == "取消" { clearCard() }
+      if source == .ui && action == "cancel" { clearCard() }
     } else {
       popup.dismiss()
       bubble("")
@@ -365,7 +369,9 @@ final class Assistant {
     switch msg["type"] as? String {
     case "ready":
       ready = true
-      if !live && CommandLine.arguments.contains("--demo") { demo() } else { bubble("单击说话，双击打字。") }
+      if !live && CommandLine.arguments.contains("--demo") {
+        demo()
+      } else { bubble("单击说话，双击打字。") }
     case "exit", "error":
       waiting = false
       disconnect()
@@ -403,9 +409,7 @@ final class Assistant {
         review?.hearing = true
         partial = true
         if !composer.isVisible { transcript.update(value) }
-        if msg["prefetch"] as? Bool == true && review == nil {
-          bubble("我先查一下那天的空房。")
-        }
+
       } else {
         if !composer.isVisible { transcript.update(value, final: true) }
         if playing { epoch += 1 }
@@ -413,14 +417,16 @@ final class Assistant {
       }
     case "busy":
       waiting = false
-      if let review { review.updating = true } else { bubble("我查一下空房…") }
+      if let review { review.updating = true } else { bubble(value.isEmpty ? "我查一下空房…" : value) }
     case "thinking":
+      review?.updating = true
       let stamp = turn
       waiting = true
       DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
         if let self, self.waiting, self.turn == stamp { self.bubble("我想想…") }
       }
     case "reply":
+      if playing && msg["failed"] as? Bool == true { disconnect() }
       waiting = false
       submitting = false
       if let json = msg["card"] as? [String: Any],

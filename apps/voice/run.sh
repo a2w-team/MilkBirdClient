@@ -28,23 +28,7 @@ for phrase in '帮我订个会议室' '明天下午三点，六个人' '一个�
   i=$((i+1))
 done
 
-# Pinned 4-bit local model. Avoid executing remote model code or downloading at inference time.
-base=https://huggingface.co/mlx-community/Qwen3-1.7B-4bit/resolve/3b1b1768f8f8cf8351c712464f906e86c2b8269e
-mirror=https://modelscope.cn/models/mlx-community/Qwen3-1.7B-4bit/resolve/master
-while read -r hash dest; do
-  if [[ -s "$dest" ]] && echo "$hash  $dest" | shasum -a 256 --quiet -c -; then
-    continue
-  fi
-  for source in "$base" "$mirror"; do
-    if curl -fL --connect-timeout 12 --speed-limit 1024 --speed-time 30 --retry 1 \
-      "$source/${dest##*/}" -o "$dest.part" &&
-      echo "$hash  $dest.part" | shasum -a 256 -c -; then
-      mv "$dest.part" "$dest"
-      continue 2
-    fi
-  done
-  echo "模型文件下载或校验失败：$dest" >&2
-  exit 1
-done < model.sha256
 ./build.sh
-if [[ "${1:-}" != "--build" ]]; then open .build/MilkBirdVoice.app --args "$@"; fi
+if [[ "${1:-}" != "--build" ]]; then
+  open .build/MilkBirdVoice.app --args "$@"
+fi

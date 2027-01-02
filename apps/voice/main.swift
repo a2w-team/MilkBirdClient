@@ -44,7 +44,7 @@ private func receivePetEvent(_ code: Int32) {
     case 302: assistant.typeInstead()
     case 303: assistant.demo()
     case 304: assistant.suspend()
-    case 305: assistant.send("取消")
+    case 305: assistant.send("取消", action: "cancel")
     case 306: assistant.petClick()
     case 307: break  // Mouse down already cancelled the pending single click above.
     default: break

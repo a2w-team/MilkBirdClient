@@ -5,7 +5,10 @@ final class PetPanel: NSPanel {
   static let mint = NSColor(srgbRed: 0.4, green: 0.94, blue: 0.76, alpha: 1)
   override var canBecomeKey: Bool { !ignoresMouseEvents }
 
-  init(interactive: Bool) {
+  private let above: Bool
+
+  init(interactive: Bool, above: Bool = false) {
+    self.above = above
     super.init(
       contentRect: .zero,
       styleMask: interactive ? [.borderless] : [.borderless, .nonactivatingPanel],
@@ -34,7 +37,7 @@ final class PetPanel: NSPanel {
       NotificationCenter.default.addObserver(
         self, selector: #selector(position), name: NSWindow.didMoveNotification, object: pet)
     }
-    contentView?.layer?.cornerRadius = height / 2
+    contentView?.layer?.cornerRadius = min(height / 2, 16)
     setContentSize(NSSize(width: width, height: height))
     position()
     if !isVisible { orderFrontRegardless() }
@@ -47,7 +50,13 @@ final class PetPanel: NSPanel {
       max(petFrame.midX - frame.width / 2, screen.minX + 6), screen.maxX - frame.width - 6)
     // Near the menu bar the reply flips below the pet. Reserve room for it.
     let offset: CGFloat = petFrame.maxY + 44 > screen.maxY ? 55 : 0
-    let y = max(screen.minY + 3, petFrame.minY - frame.height - offset)
+    let y: CGFloat
+    if above {
+      let top = petFrame.maxY + 5
+      y = top + frame.height < screen.maxY ? top : max(screen.minY + 3, petFrame.minY - frame.height - 86)
+    } else {
+      y = max(screen.minY + 3, petFrame.minY - frame.height - offset)
+    }
     setFrameOrigin(NSPoint(x: x.rounded(), y: y.rounded()))
   }
 

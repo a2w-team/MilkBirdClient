@@ -117,7 +117,7 @@ struct BookingCard: View {
           .foregroundStyle(muted)
       }.foregroundStyle(berry).font(.system(size: 12))
       HStack(spacing: 10) {
-        Button("取消") { a.send("取消") }
+        Button("取消") { a.send("取消", action: "cancel") }
         if card.count > 1 && review.error == nil {
           Button("换一间") { a.send("换一间") }.disabled(!review.canConfirm)
         }

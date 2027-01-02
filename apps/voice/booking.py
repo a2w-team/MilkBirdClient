@@ -1,6 +1,8 @@
 """In-process adapter to the sibling booking-assistant. No agent confirmation tool."""
 
+import datetime as dt
 import os
+import re
 import sys
 import time
 import uuid
@@ -9,8 +11,21 @@ from pathlib import Path
 from dialogue import Draft, clock
 
 ROOT = Path(os.environ.get("BOOKING_ROOT") or Path(__file__).resolve().parents[3] / "booking-assistant")
-sys.path.insert(0, str(ROOT))
-from assistant import daemon as booking
+# The sibling also inserts its root. Keep its tests and helpers from shadowing ours.
+_paths = sys.path[:]
+try:
+    sys.path.insert(0, str(ROOT))
+    from assistant import daemon as booking
+finally:
+    sys.path[:] = _paths
+
+
+def invalidate():
+    # The new assistant split the catalogue out of daemon.py.
+    if hasattr(booking, "rooms"):
+        booking.rooms.invalidate()
+    else:
+        booking.ROOM_CACHE.clear()
 
 
 class SchoolFixture:
@@ -34,6 +49,8 @@ class SchoolFixture:
                     ("科研楼 E2 · 305", 10),
                     ("教学楼 C1 · 208", 16),
                     ("科研楼 E3 · 201", 24),
+                    ("科研楼 E1 · 5楼 · 501", 8),
+                    ("科研楼 E1 · 5楼 · 502", 12),
                 ]
             )
         ]
@@ -68,7 +85,7 @@ class Rooms:
         self.live = live
         self.pending = None
         self.cache_owner = None
-        booking.ROOM_CACHE.clear()
+        invalidate()
         if not live:
             self.school = SchoolFixture()
             booking.bc.api = self.school.api
@@ -86,17 +103,18 @@ class Rooms:
         """Read-only. All booking-assistant cache access runs on one I/O thread."""
         owner = self.account()
         if owner != self.cache_owner:
-            booking.ROOM_CACHE.clear()
+            invalidate()
             self.cache_owner = owner
         if owner is None:
             return []
-        rooms = booking._scan_rooms(date.strftime("%Y%m%d"))
+        day = date.strftime("%Y%m%d")
+        rooms = booking.rooms.scan(day)[0] if hasattr(booking, "rooms") else booking._scan_rooms(day)
         if self.account() != owner:
-            booking.ROOM_CACHE.clear()
+            invalidate()
             raise RuntimeError("Account changed during room scan")
         return rooms
 
-    def prepare(self, d: Draft):
+    def prepare(self, d: Draft, selected=None):
         day = d.date.strftime("%Y%m%d")
         start, end = clock(d.start), clock(d.start + d.minutes)
         slot = day + start.replace(":", "") + "-" + day + end.replace(":", "")
@@ -113,13 +131,19 @@ class Rooms:
         if not options:
             return "没找到空房，换个时间？", None
         options.sort()
-        capacity, name, key = options[d.index % len(options)]
+        if selected is not None:
+            chosen = next((v for v in options if v[2] == selected), None)
+            if chosen is None:
+                return "这个房间的时段已变化。", None
+        else:
+            chosen = options[d.index % len(options)]
+        capacity, name, key = chosen
         preview = booking.reserve_room(key, start, end, d.subject, day)
         if self.account() != owner:
-            booking.ROOM_CACHE.clear()
+            invalidate()
             return "登录已变更，请重新查询。", None
         if not isinstance(preview, booking.Confirmation):
-            booking.ROOM_CACHE.clear()
+            invalidate()
             return "这个时段不可约，请换一个。", None
         nonce = uuid.uuid4().hex
         details = {x["label"]: x["value"] for x in preview.details}
@@ -142,9 +166,90 @@ class Rooms:
         if time.monotonic() >= deadline:
             return "确认已过期，请重新查询。"
         if self.account() != owner:
-            booking.ROOM_CACHE.clear()
+            invalidate()
             return "登录状态有变化，请重新查询。"
         result = preview.submit("")
         if result["status"] != "booked":
             return "未订成功，请重新查询。"
         return "预约成功！" if self.live else "演示预约成功，没实际下单。"
+
+    def availability(self, fields, today):
+        """Bounded public projections only. No attendee, title, owner or key goes to the model."""
+        owner = self.account()
+        if owner is None:
+            return {"status": "login_required", "items": []}, {}
+        requested = fields.get("date")
+        day = dt.date.fromisoformat(requested) if requested else today
+        minutes = fields.get("minutes") or 30
+        start = fields.get("start")
+        requested_time = int(start[:2]) * 60 + int(start[3:]) if start else None
+        options = []
+        for offset in range(1 if requested else 2):
+            date = day + dt.timedelta(days=offset)
+            stamp = date.strftime("%Y%m%d")
+            for room in self.scan(date):
+                if room.get("read_only") or "会议" not in (room.get("room_type_cn") or ""):
+                    continue
+                seats = int(room.get("capacity") or 0)
+                if seats < (fields.get("people") or 0) or not location_matches(room, fields):
+                    continue
+                times = booking.bc.free_slots(room, stamp, minutes)
+                if not times:
+                    continue
+
+                def rank(slot):
+                    t = int(slot[8:10]) * 60 + int(slot[10:12])
+                    return (abs(t - requested_time) if start else t, t)
+
+                for slot in sorted(times, key=rank)[:2]:
+                    distance, t = rank(slot)
+                    actual_end = int(slot[-4:-2]) * 60 + int(slot[-2:])
+                    exact = bool(
+                        requested
+                        and start
+                        and not distance
+                        and fields.get("minutes")
+                        and actual_end - t == minutes
+                    )
+                    name = room["room_path_cn"].strip()
+                    item = dict(
+                        room=name,
+                        capacity=seats,
+                        date=date.isoformat(),
+                        start=clock(t),
+                        end=clock(actual_end),
+                        exact=exact,
+                    )
+                    options.append(((not exact, distance, seats, name), item, room["room_key"]))
+            if options:
+                break
+        if self.account() != owner:
+            raise RuntimeError("Account changed")
+        items, keys = [], {}
+        for _, item, key in sorted(options, key=lambda o: o[0])[:16]:
+            ref = str(len(items) + 1)
+            items.append(dict(id=ref, **item))
+            if item["exact"]:
+                keys[ref] = (key, owner)
+        return dict(status="ok", items=items, sample_minutes=minutes, demo=not self.live), keys
+
+
+def location_matches(room, fields):
+    """Compare structured constraints to catalogue metadata, never to the user's utterance."""
+    name = room["room_path_cn"]
+    building = fields.get("building")
+    if building:
+        catalogue = f"{room.get('building_name_cn') or ''} {name}"
+        if not re.search(
+            r"(?<![A-Za-z0-9])" + re.escape(building) + r"(?![A-Za-z0-9])", catalogue, re.I
+        ):
+            return False
+    floor = fields.get("floor")
+    if floor is not None:
+        level = str(room.get("floor") or room.get("floor_name_cn") or "")
+        if not (
+            level == str(floor)
+            or re.search(rf"(?<!\d){floor}\s*(?:楼|层|F\b)", level + " " + name, re.I)
+        ):
+            return False
+    return True
