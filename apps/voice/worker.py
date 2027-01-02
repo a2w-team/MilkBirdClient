@@ -31,7 +31,14 @@ def load_speech():
 
 def main():
     session = Session(out=emit, live="--live" in sys.argv)
-    emit(type="ready")
+    signed_in = False
+    if session.rooms.live:
+        from campus_login import ensure_login
+
+        signed_in = ensure_login()
+        if signed_in:
+            session.io.submit(session.rooms.status)
+    emit(type="ready", signed_in=signed_in)
     # Prepare the decoder without opening the microphone or blocking typed turns.
     loader = ThreadPoolExecutor(max_workers=1)
     decoder = loader.submit(load_speech)

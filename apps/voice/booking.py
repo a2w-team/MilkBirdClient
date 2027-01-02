@@ -16,6 +16,7 @@ _paths = sys.path[:]
 try:
     sys.path.insert(0, str(ROOT))
     from assistant import daemon as booking
+    from assistant import mcp_server as campus
 finally:
     sys.path[:] = _paths
 
@@ -86,7 +87,11 @@ class Rooms:
         self.pending = None
         self.cache_owner = None
         invalidate()
-        if not live:
+        if live:
+            from campus_login import campus_network
+
+            campus_network()
+        else:
             self.school = SchoolFixture()
             booking.bc.api = self.school.api
             booking._remember_booking = lambda _: None
@@ -95,8 +100,10 @@ class Rooms:
         if not self.live:
             return "demo"
         try:
+            if not booking.bc.ac.fresh(booking.bc.load_token(), 0):
+                return None
             return (ROOT / ".token.json").stat().st_mtime_ns
-        except FileNotFoundError:
+        except (FileNotFoundError, RuntimeError):
             return None
 
     def scan(self, date):
@@ -173,6 +180,68 @@ class Rooms:
             return "未订成功，请重新查询。"
         return "预约成功！" if self.live else "演示预约成功，没实际下单。"
 
+    def status(self):
+        if not self.live:
+            return {"status": "demo"}
+        if self.account() is None:
+            return {"status": "login_required"}
+        campus.ensure_daemon()
+        state = campus.call_tool("booking_status", {})["auth"]["state"]
+        return {"status": "login_required" if state == "auth_required" else state}
+
+    def schedule(self, room, date, minutes):
+        if self.live:
+            if self.account() is None:
+                return {"status": "login_required"}
+            campus.ensure_daemon()
+            data = campus.call_tool(
+                "room_schedule", dict(room=room, date=date, duration_minutes=minutes)
+            )
+        else:
+            data = booking.room_schedule(room, date, minutes)
+        # Do not forward booking titles, occupants, internal keys or login metadata.
+        return dict(
+            status="ok", room=data["room"], date=data["date"], free=data["free"][:48], demo=not self.live
+        )
+
+    def _recent(self, fields, minutes, owner):
+        """Use the authenticated assistant for its fast, cached next-eight-hours query."""
+        campus.ensure_daemon()
+        data = campus.call_tool("free_rooms", {"duration_minutes": minutes, "limit": 200})
+        if self.account() != owner:
+            raise RuntimeError("Account changed")
+        items = []
+        for slot in data["items"]:
+            if "会议" not in (slot.get("type") or ""):
+                continue
+            if int(slot.get("capacity") or 0) < fields.get("people", 0) or not location_matches(
+                {"room_path_cn": slot["room"]}, fields
+            ):
+                continue
+            start = dt.datetime.strptime(slot["free_from_ts"], "%Y%m%d%H%M")
+            items.append(
+                dict(
+                    id=str(len(items) + 1),
+                    room=slot["room"],
+                    capacity=slot.get("capacity"),
+                    date=start.date().isoformat(),
+                    start=slot["free_from"],
+                    end=slot["free_until"],
+                    exact=False,
+                )
+            )
+            if len(items) == 12:
+                break
+        if items:
+            return dict(
+                status="ok",
+                items=items,
+                sample_minutes=minutes,
+                demo=False,
+                as_of_sec_ago=data.get("query", {}).get("as_of_sec_ago"),
+            ), {}
+        # After hours the daemon has no near-term slots. Continue with the daily catalogue.
+
     def availability(self, fields, today):
         """Bounded public projections only. No attendee, title, owner or key goes to the model."""
         owner = self.account()
@@ -181,6 +250,10 @@ class Rooms:
         requested = fields.get("date")
         day = dt.date.fromisoformat(requested) if requested else today
         minutes = fields.get("minutes") or 30
+        if self.live and not requested and not fields.get("start"):
+            recent = self._recent(fields, minutes, owner)
+            if recent:
+                return recent
         start = fields.get("start")
         requested_time = int(start[:2]) * 60 + int(start[3:]) if start else None
         options = []
@@ -211,7 +284,7 @@ class Rooms:
                         and fields.get("minutes")
                         and actual_end - t == minutes
                     )
-                    name = room["room_path_cn"].strip()
+                    name = room["room_path_cn"].strip().rstrip(" ,，")
                     item = dict(
                         room=name,
                         capacity=seats,

@@ -298,5 +298,3 @@ class Session:
                 self.prefetch(preview_day(merged, now))
             self.out(type="thinking", turn=self.turn)
             self.jobs.put((self.revision, merged))
-
-

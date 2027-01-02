@@ -14,6 +14,7 @@ if [[ -f "$sense/Shared/CoreMLSenseVoice.swift" && -d "$sense/iPhoneApp/Models/S
 else
   rm -f .build/sense-path
 fi
+swiftc -parse-as-library login/sso.swift -o .build/CampusSSO
 app="$PWD/.build/MilkBirdVoice.app"
 bundle="$app/Contents"
 mkdir -p "$bundle/MacOS" "$bundle/Resources"

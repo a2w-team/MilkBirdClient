@@ -68,7 +68,7 @@ class Session:
             if self.submitting or self.spec is not None:
                 return
             self.probe += 1
-            self.local.submit(self._classify, self.utterance, self.probe, text, self.active)
+            return self.local.submit(self._classify, self.utterance, self.probe, text, self.active)
 
     def _classify(self, utterance, probe, text, active):
         with self.lock:
@@ -122,8 +122,17 @@ class Session:
         self.fragments.clear()
         self.begin_speech()
 
-    def _run(self, rev, context, action, review):
+    def _run(self, rev, context, action, review, probe):
         try:
+            if probe:
+                probe.result(timeout=12)
+            with self.lock:
+                spec = self.spec if self.current(rev) else None
+            if spec and action == "text":
+                result = self._lookup(rev, spec[0], spec[1])
+                if result is None:
+                    return
+                context["availability"] = result[0]
             if self.current(rev):
                 self._converse(rev, context, action, review)
         except Exception as exc:
@@ -141,13 +150,50 @@ class Session:
                     message = "这轮没处理完，保留了之前的条件。请再试一次。"
                 self.reply(message, cancelled=True, failed=True)
 
+    def _tool(self, rev, name, args):
+        if not self.current(rev):
+            raise RuntimeError("interrupted")
+        today = dt.datetime.now(ZONE).date()
+        if name == "free_rooms" and "subject" not in args:
+            query = merge({}, args)
+            lookup = self._lookup(rev, query, today)
+            if lookup is None:
+                raise RuntimeError("interrupted")
+            return lookup[0]
+        if name == "booking_status" and not args:
+            job = self.io.submit(self.rooms.status)
+        elif name == "room_schedule" and set(args) <= {"room", "date", "minutes"}:
+            room = args.get("room")
+            if not isinstance(room, str) or not 0 < len(room.strip()) <= 120:
+                raise ValueError("room")
+            fields = merge({}, {k: v for k, v in args.items() if k != "room"})
+            date = fields.get("date", today.isoformat()).replace("-", "")
+            job = self.io.submit(self.rooms.schedule, room.strip(), date, fields.get("minutes", 30))
+        else:
+            raise ValueError("unknown tool")
+        try:
+            return job.result(timeout=15)
+        except Exception:
+            return {"status": "unavailable"}
+
     def _converse(self, rev, context, action, review):
         fields = context["fields"]
+        plan = {}
+        queried = []
+        schedules = []
         if action in ("title", "refresh"):
             changes = {"subject": context["messages"][-1]} if action == "title" else {}
         else:
-            # Run concurrently with the local topic probe and any speculative scan.
-            plan = self.brain.understand(context)
+
+            def call_tool(name, args):
+                result = self._tool(rev, name, args)
+                if name == "free_rooms":
+                    queried.append(result)
+                elif name == "room_schedule":
+                    schedules.append(result)
+                return result
+
+            plan = self.brain.understand(context, call_tool=call_tool)
             with self.lock:
                 if not self.current(rev):
                     return
@@ -166,18 +212,31 @@ class Session:
 
         fields = merge(fields, changes)
         missing = [k for k in REQUIRED if k not in fields]
+        # When the first, grounded model call already answers, skip an extra planning round.
+        if (
+            plan.get("reply", "").strip()
+            and not plan.get("room")
+            and (queried or schedules or context.get("availability"))
+        ):
+            available = queried[-1] if queried else context.get("availability", {"items": []})
+            with self.lock:
+                if not self.current(rev):
+                    return
+                self.fields, self.active = fields, True
+                self.options = available["items"]
+                text = plan["reply"].strip()
+                self._remember(text)
+                self.reply(text, cancelled=True)
+            return
         result = self._lookup(rev, fields, dt.datetime.now(ZONE).date())
         if result is None or not self.current(rev):
             return
         available, keys = result
         next_context = dict(context, fields=fields, missing=missing, availability=available)
-        if action in ("title", "refresh"):
+        if plan.get("room") or action in ("title", "refresh"):
+            room = plan.get("room") or context["review"]["room"]
             ref = next(
-                (
-                    item["id"]
-                    for item in available["items"]
-                    if item["room"] == context["review"]["room"] and item["exact"]
-                ),
+                (item["id"] for item in available["items"] if item["room"] == room and item["exact"]),
                 None,
             )
             answer = (
@@ -186,7 +245,11 @@ class Session:
         else:
             answer = None
         if not answer:
+            if plan.get("room"):
+                next_context["error"] = "选中的房间没有匹配时段，只可追问或建议替代项。"
             answer = self.brain.decide(next_context)
+            if plan.get("room") and answer.get("action") == "preview":
+                raise ValueError("room mismatch")
         if not self.current(rev):
             return
         pending = None
@@ -308,12 +371,13 @@ class Session:
                 previous_options=self.options,
                 review=({k: v for k, v in pending[0].items() if k != "id"} if pending else None),
             )
+            probe = None
             if self.spec is None:
                 if self.active:
                     self._prefetch()
                 else:
-                    self.partial(" ".join(self.fragments))
-            job = self.jobs.submit(self._run, self.revision, context, kind, pending)
+                    probe = self.partial(" ".join(self.fragments))
+            job = self.jobs.submit(self._run, self.revision, context, kind, pending, probe)
             self.tasks.add(job)
             job.add_done_callback(self._finished)
 

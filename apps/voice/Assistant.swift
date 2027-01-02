@@ -8,7 +8,7 @@ struct Card: Decodable {
 
 final class Assistant {
   let root = Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent()
-  let live = CommandLine.arguments.contains("--live")
+  let live = !CommandLine.arguments.contains("--demo") && !CommandLine.arguments.contains("--sandbox")
   let worker = LocalWorker()
   let mic = Microphone()
   private let gate = VoiceGate()
@@ -371,7 +371,11 @@ final class Assistant {
       ready = true
       if !live && CommandLine.arguments.contains("--demo") {
         demo()
-      } else { bubble("单击说话，双击打字。") }
+      } else if live && msg["signed_in"] as? Bool != true {
+        bubble("校园未登录，重启奶鸟可重新登录。")
+      } else {
+        bubble(live ? "校园实约 · 单击说话，双击打字" : "模拟房源 · 单击说话，双击打字")
+      }
     case "exit", "error":
       waiting = false
       disconnect()

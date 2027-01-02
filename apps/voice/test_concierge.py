@@ -65,19 +65,16 @@ class ConciergeTests(unittest.TestCase):
         self.s.wait_idle()
         return self.events[-1]
 
-    def test_multiturn_parallel_and_confirmation(self):
+    def test_multiturn_prefetch_and_confirmation(self):
         started = threading.Event()
-        understanding = threading.Event()
         lookup = self.s.rooms.availability
 
         def scan(*args):
             started.set()
-            if not understanding.wait(2):
-                raise TimeoutError
             return lookup(*args)
 
-        def first(ctx):
-            understanding.set()
+        def first(ctx, call_tool):
+            self.assertTrue(ctx["availability"]["items"])
             if not started.wait(2):
                 raise TimeoutError
             return plan()
@@ -172,7 +169,7 @@ class ConciergeTests(unittest.TestCase):
     def test_interruption_preserves_final_text_ignores_stale_response(self):
         entered, release = threading.Event(), threading.Event()
 
-        def understand(ctx):
+        def understand(ctx, call_tool):
             if len(ctx["messages"]) == 1:
                 entered.set()
                 release.wait(3)
@@ -308,3 +305,135 @@ class ConciergeTests(unittest.TestCase):
         self.assertIn("换到 502", self.say("预订会议室")["text"])
         self.assertFalse(self.s.rooms.pending)
         self.assertEqual(len(self.orders), 1)
+
+    def test_tool_roundtrip_and_first_call_has_grounding(self):
+        self.s.brain = DeepSeek()
+
+        def respond(msg):
+            return Mock(
+                status_code=200,
+                json=lambda: dict(
+                    choices=[
+                        dict(finish_reason="tool_calls" if "tool_calls" in msg else "stop", message=msg)
+                    ]
+                ),
+            )
+
+        def calls(name, args):
+            return respond(
+                dict(
+                    role="assistant",
+                    content=None,
+                    tool_calls=[
+                        dict(
+                            type="function",
+                            id="call1",
+                            function=dict(name=name, arguments=json.dumps(args)),
+                        )
+                    ],
+                )
+            )
+
+        def last(body):
+            return respond(dict(content=json.dumps(body)))
+
+        with (
+            patch.dict(os.environ, DEEPSEEK_API_KEY="placeholder"),
+            patch(
+                "requests.post",
+                side_effect=[
+                    calls(
+                        "free_rooms",
+                        {"date": full()["date"], "start": "15:00", "people": 6, "minutes": 60},
+                    ),
+                    calls("room_schedule", {"room": "501", "date": full()["date"]}),
+                    calls("confirm", {"id": "forged"}),
+                    last(dict(intent="room", changes={"people": 6}, reply="需要哪个时段？")),
+                ],
+            ) as http,
+        ):
+            self.assertEqual(self.say("帮我查一下周会的房间")["text"], "需要哪个时段？")
+            initial = http.call_args_list[0].kwargs["json"]
+            ctx = json.loads(initial["messages"][1]["content"])
+            self.assertEqual(ctx["messages"], ["帮我查一下周会的房间"])
+            self.assertTrue(ctx["availability"]["items"])
+            self.assertEqual(
+                {t["function"]["name"] for t in initial["tools"]},
+                {"free_rooms", "booking_status", "room_schedule", "reserve_room"},
+            )
+            results = [r for r in http.call_args.kwargs["json"]["messages"] if r["role"] == "tool"]
+            self.assertEqual(len(results), 3)
+            self.assertTrue(json.loads(results[0]["content"])["items"][0]["exact"])
+            self.assertIn("free", json.loads(results[1]["content"]))
+            self.assertIn("invalid_arguments", results[2]["content"])
+            self.assertNotIn("room_key", json.dumps(results))
+            self.assertFalse(self.orders)
+
+    def test_reservation_tool_returns_only_local_preview(self):
+        self.s.brain = DeepSeek()
+        args = dict(full(), room="科研楼 E1 · 5楼 · 501")
+        message = dict(
+            role="assistant",
+            tool_calls=[
+                dict(
+                    id="reserve",
+                    type="function",
+                    function=dict(name="reserve_room", arguments=json.dumps(args)),
+                )
+            ],
+        )
+        response = Mock(
+            status_code=200,
+            json=lambda: dict(choices=[dict(finish_reason="tool_calls", message=message)]),
+        )
+        with (
+            patch.dict(os.environ, DEEPSEEK_API_KEY="placeholder"),
+            patch("requests.post", return_value=response),
+        ):
+            card = self.say("在指定房间开周会")["card"]
+            self.assertEqual(card["room"], args["room"])
+            self.assertFalse(self.orders)
+            self.send("cancel", source="ui")
+            self.send("confirm", id=card["id"])
+            self.assertFalse(self.orders)
+
+    def test_campus_projection_and_never_fallback_to_demo(self):
+        from booking import Rooms, campus
+
+        with patch.dict(os.environ):
+            live = Rooms(True)
+        with patch.object(live, "account", return_value=None):
+            self.assertEqual(live.availability({}, dt.date.today())[0]["status"], "login_required")
+        data = dict(
+            items=[
+                dict(
+                    type="会议室",
+                    room="E1 501",
+                    capacity=8,
+                    free_from="12:00",
+                    free_until="12:30",
+                    free_from_ts="203001011200",
+                    room_key="private",
+                    subject="private",
+                    participants=["private"],
+                )
+            ]
+        )
+        with (
+            patch.object(live, "account", return_value=1),
+            patch.object(campus, "ensure_daemon"),
+            patch.object(campus, "call_tool", return_value=data) as tool,
+        ):
+            public, keys = live.availability({}, dt.date.today())
+            self.assertEqual(tool.call_args.args[0], "free_rooms")
+            self.assertFalse(public["demo"])
+            self.assertNotIn("private", json.dumps(public))
+            self.assertFalse(keys)
+            tool.return_value = {
+                "room": "E1",
+                "date": "20300101",
+                "busy": [{"subject": "private"}],
+                "free": ["12:00-12:30"],
+            }
+            schedule = live.schedule("E1", "20300101", 30)
+            self.assertNotIn("private", json.dumps(schedule))

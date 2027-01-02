@@ -1,2 +1,10 @@
 .build/
 __pycache__/
+.env
+*.env
+.token.json
+.session.json
+*.key
+*.pem
+*.token
+*.log
